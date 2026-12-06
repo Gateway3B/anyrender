@@ -40,6 +40,8 @@ struct ActiveRenderState {
     depth_texture_view: TextureView,
     texture_bindings: ExternalTextures,
     render_surface: SurfaceRenderer<'static>,
+    #[cfg(feature = "log_frame_times")]
+    gpu_timer: Option<super::gpu_timer::GpuTimer>,
 }
 
 /// Result of a successful asynchronous resume; both the active state and the
@@ -99,6 +101,9 @@ impl VelloGpuWindowRenderer {
 fn build_wgpu_context(config: &VelloGpuRendererOptions) -> WGPUContext {
     let features =
         config.features.unwrap_or_default() | Features::CLEAR_TEXTURE | Features::PIPELINE_CACHE;
+    // Asked for, not required: the context requests only what the adapter has.
+    #[cfg(feature = "log_frame_times")]
+    let features = features | Features::TIMESTAMP_QUERY | Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
     WGPUContext::with_features_and_limits(Some(features), config.limits.clone())
 }
 
@@ -324,8 +329,13 @@ impl WindowRenderer for VelloGpuWindowRenderer {
                 height: height as u16,
             });
 
+            #[cfg(feature = "log_frame_times")]
+            let gpu_timer =
+                super::gpu_timer::GpuTimer::new(render_surface.device(), render_surface.queue());
             let _ = sender.send(InitOutput {
                 active: ActiveRenderState {
+                    #[cfg(feature = "log_frame_times")]
+                    gpu_timer,
                     renderer,
                     resources,
                     depth_texture_view,
@@ -450,6 +460,10 @@ impl WindowRenderer for VelloGpuWindowRenderer {
             return;
         };
 
+        #[cfg(feature = "log_frame_times")]
+        if let Some(gpu_timer) = &mut state.gpu_timer {
+            gpu_timer.begin(&mut encoder);
+        }
         state
             .renderer
             .render(
@@ -472,7 +486,15 @@ impl WindowRenderer for VelloGpuWindowRenderer {
             &mut state.texture_bindings,
         )
         .finish_frame();
+        #[cfg(feature = "log_frame_times")]
+        if let Some(gpu_timer) = &mut state.gpu_timer {
+            gpu_timer.end(&mut encoder);
+        }
         render_surface.queue().submit([encoder.finish()]);
+        #[cfg(feature = "log_frame_times")]
+        if let Some(gpu_timer) = &mut state.gpu_timer {
+            gpu_timer.submitted();
+        }
         timer.record_time("render");
 
         drop(texture_view);
