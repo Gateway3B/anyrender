@@ -483,10 +483,9 @@ impl WindowRenderer for VelloGpuWindowRenderer {
         }
         timer.record_time("present");
 
-        render_surface
-            .device()
-            .poll(wgpu::PollType::wait_indefinitely())
-            .unwrap();
+        // Let the device run its callbacks and free what finished, without waiting for the
+        // GPU to be done with the frame just handed over.
+        render_surface.device().poll(wgpu::PollType::Poll).unwrap();
 
         timer.record_time("wait");
         timer.print_times("vello_gpu: ");
