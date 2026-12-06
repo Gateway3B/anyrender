@@ -48,10 +48,16 @@ impl DeviceHandle {
 
         // Determine limits to request
         // The user may override the limits
-        let required_limits = override_limits.clone().unwrap_or_else(|| Limits {
-            // Fix iOS simulator
-            max_inter_stage_shader_variables: 15,
-            ..Limits::default()
+        let required_limits = override_limits.clone().unwrap_or_else(|| {
+            Limits {
+                // Fix iOS simulator
+                max_inter_stage_shader_variables: 15,
+                ..Limits::default()
+            }
+            // Never more than the adapter has: asking for it fails the request outright, and
+            // a phone's GPU has less than the defaults (a Mali-G71 has 4 color attachments,
+            // not 8).
+            .or_worse_values_from(&adapter.limits())
         });
 
         // Create the device and the queue
