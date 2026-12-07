@@ -40,6 +40,61 @@ fn spawn_init<F: Future<Output = ()>>(f: F) {
     pollster::block_on(f);
 }
 
+/// The pipeline cache saved for this device's driver, or an empty one, and the file it
+/// lives in. `None` where the backend has no pipeline cache (only Vulkan has one).
+#[cfg(not(target_arch = "wasm32"))]
+fn load_pipeline_cache(
+    dir: &std::path::Path,
+    device_handle: &DeviceHandle,
+) -> Option<(wgpu::PipelineCache, std::path::PathBuf)> {
+    if !device_handle
+        .device
+        .features()
+        .contains(Features::PIPELINE_CACHE)
+    {
+        return None;
+    }
+    let path = dir.join(wgpu::util::pipeline_cache_key(
+        &device_handle.adapter.get_info(),
+    )?);
+    let data = std::fs::read(&path).ok();
+    // SAFETY: the data is what `get_data` wrote for a device with this key; the driver
+    // checks its header and `fallback` starts empty when it does not match.
+    let cache = unsafe {
+        device_handle
+            .device
+            .create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                label: Some("anyrender_vello_gpu"),
+                data: data.as_deref(),
+                fallback: true,
+            })
+    };
+    Some((cache, path))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn load_pipeline_cache(
+    _dir: &std::path::Path,
+    _device_handle: &DeviceHandle,
+) -> Option<(wgpu::PipelineCache, std::path::PathBuf)> {
+    None
+}
+
+/// Writes the cache beside its file and renames it over, so a crash never leaves half a
+/// cache. A failure only costs the next start its compile.
+fn save_pipeline_cache(cache: &wgpu::PipelineCache, path: &std::path::Path) {
+    let Some(data) = cache.get_data() else {
+        return;
+    };
+    if std::fs::read(path).is_ok_and(|old| old == data) {
+        return;
+    }
+    let temp = path.with_extension("temp");
+    let _ = std::fs::create_dir_all(path.parent().unwrap_or(path))
+        .and_then(|()| std::fs::write(&temp, &data))
+        .and_then(|()| std::fs::rename(&temp, path));
+}
+
 struct ActiveRenderState {
     renderer: VelloGpuRenderer,
     resources: Resources,
@@ -57,6 +112,18 @@ struct ActiveRenderState {
 /// `WGPUContext` are returned so the renderer can reclaim the context.
 struct InitOutput {
     active: ActiveRenderState,
+    /// Whether the renderer is the parked one, whose image cache still holds.
+    reused: bool,
+}
+
+/// What a suspended renderer keeps of its last device: the programs and caches, whose
+/// pipelines take a slow driver (an old Mali) over a second to build, during which the
+/// window shows black. Only the surface goes with the window.
+struct ParkedRenderer {
+    device: wgpu::Device,
+    renderer: VelloGpuRenderer,
+    resources: Resources,
+    texture_bindings: ExternalTextures,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -73,6 +140,7 @@ pub struct VelloGpuWindowRenderer {
     // Window is cached even when suspended so that it can be reused when the app is resumed after being suspended
     render_state: RenderState,
     window_handle: Option<Arc<dyn WindowHandle>>,
+    parked: Option<ParkedRenderer>,
 
     wgpu_context: WGPUContext,
     scene: VelloGpuScene,
@@ -91,6 +159,7 @@ impl VelloGpuWindowRenderer {
         let wgpu_context = build_wgpu_context(&config);
         Self {
             render_state: RenderState::Suspended,
+            parked: None,
             config,
             wgpu_context,
             window_handle: None,
@@ -237,9 +306,16 @@ impl WindowRenderer for VelloGpuWindowRenderer {
         };
         let desired_maximum_frame_latency = self.config.desired_maximum_frame_latency;
         let keep_frames = self.config.keep_frames;
+        let pipeline_cache_dir = self.config.pipeline_cache_dir.clone();
         let existing_device_handle = self
             .wgpu_context
             .find_compatible_device_handle(Some(&surface));
+        // The parked renderer serves only the device it was built on.
+        let parked = self.parked.take().filter(|parked| {
+            existing_device_handle
+                .as_ref()
+                .is_some_and(|handle| handle.device == parked.device)
+        });
 
         spawn_init(async move {
             let device_handle = match existing_device_handle {
@@ -331,16 +407,33 @@ impl WindowRenderer for VelloGpuWindowRenderer {
             )
             .expect("Error creating SurfaceRenderer");
 
-            let (renderer, resources) = VelloGpuRenderer::new_with(
-                render_surface.device(),
-                render_surface.queue(),
-                &RenderTargetConfig {
-                    format: DEFAULT_TEXTURE_FORMAT,
-                    width: width as u16,
-                    height: height as u16,
-                },
-                render_settings,
-            );
+            let reused = parked.is_some();
+            let (renderer, resources, texture_bindings) = match parked {
+                Some(parked) => (parked.renderer, parked.resources, parked.texture_bindings),
+                None => {
+                    let pipeline_cache = pipeline_cache_dir
+                        .as_deref()
+                        .and_then(|dir| load_pipeline_cache(dir, &render_surface.device_handle));
+                    let render_settings = match &pipeline_cache {
+                        Some((cache, _)) => render_settings.with_pipeline_cache(cache.clone()),
+                        None => render_settings,
+                    };
+                    let (renderer, resources) = VelloGpuRenderer::new_with(
+                        render_surface.device(),
+                        render_surface.queue(),
+                        &RenderTargetConfig {
+                            format: DEFAULT_TEXTURE_FORMAT,
+                            width: width as u16,
+                            height: height as u16,
+                        },
+                        render_settings,
+                    );
+                    if let Some((cache, path)) = pipeline_cache {
+                        save_pipeline_cache(&cache, &path);
+                    }
+                    (renderer, resources, ExternalTextures::default())
+                }
+            };
             let depth_texture_view = renderer.create_depth_texture_view(&RenderSize {
                 width: width as u16,
                 height: height as u16,
@@ -350,6 +443,7 @@ impl WindowRenderer for VelloGpuWindowRenderer {
             let gpu_timer =
                 super::gpu_timer::GpuTimer::new(render_surface.device(), render_surface.queue());
             let _ = sender.send(InitOutput {
+                reused,
                 active: ActiveRenderState {
                     #[cfg(feature = "log_frame_times")]
                     gpu_timer,
@@ -358,7 +452,7 @@ impl WindowRenderer for VelloGpuWindowRenderer {
                     depth_texture_view,
                     render_surface,
                     frame_kept: false,
-                    texture_bindings: ExternalTextures::default(),
+                    texture_bindings,
                 },
             });
             on_ready();
@@ -370,7 +464,11 @@ impl WindowRenderer for VelloGpuWindowRenderer {
             RenderState::Active { .. } => true,
             RenderState::Suspended => false,
             RenderState::Pending { receiver } => match receiver.try_recv() {
-                Ok(Some(InitOutput { active })) => {
+                Ok(Some(InitOutput { active, reused })) => {
+                    if reused {
+                        self.render_state = RenderState::Active(active);
+                        return true;
+                    }
                     self.cached_images.clear();
                     let max = active
                         .render_surface
@@ -380,7 +478,14 @@ impl WindowRenderer for VelloGpuWindowRenderer {
                         .min(u16::MAX as u32) as u16;
                     self.cached_images.set_max_image_size((max, max));
                     let device_handle = active.render_surface.device_handle.clone();
-                    self.wgpu_context.device_pool.push(device_handle);
+                    if !self
+                        .wgpu_context
+                        .device_pool
+                        .iter()
+                        .any(|pooled| pooled.device == device_handle.device)
+                    {
+                        self.wgpu_context.device_pool.push(device_handle);
+                    }
                     self.render_state = RenderState::Active(active);
                     true
                 }
@@ -390,8 +495,18 @@ impl WindowRenderer for VelloGpuWindowRenderer {
     }
 
     fn suspend(&mut self) {
-        self.render_state = RenderState::Suspended;
-        self.cached_images.clear();
+        match std::mem::replace(&mut self.render_state, RenderState::Suspended) {
+            RenderState::Active(active) => {
+                // Images stay registered with the parked resources, so their cache stays.
+                self.parked = Some(ParkedRenderer {
+                    device: active.render_surface.device().clone(),
+                    renderer: active.renderer,
+                    resources: active.resources,
+                    texture_bindings: active.texture_bindings,
+                });
+            }
+            _ => self.cached_images.clear(),
+        }
     }
 
     fn set_size(&mut self, width: u32, height: u32) {

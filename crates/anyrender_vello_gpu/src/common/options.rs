@@ -28,6 +28,12 @@ pub struct VelloGpuRendererOptions {
     ///
     /// Defaults to `false`. Not on Apple platforms, which draw straight to the window.
     pub keep_frames: bool,
+    /// A directory to keep the GPU driver's compiled pipelines in between runs (Vulkan
+    /// only), so that a start after the first skips compiling them: on an old Mali that
+    /// took over a second with the window black.
+    ///
+    /// Defaults to `None`, compiling them on every start.
+    pub pipeline_cache_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for VelloGpuRendererOptions {
@@ -41,6 +47,7 @@ impl Default for VelloGpuRendererOptions {
             desired_maximum_frame_latency: 1,
             glyph_caching: false,
             keep_frames: false,
+            pipeline_cache_dir: None,
         }
     }
 }
@@ -105,6 +112,13 @@ impl VelloGpuRendererOptions {
     pub fn keep_frames(self, keep_frames: bool) -> Self {
         Self {
             keep_frames,
+            ..self
+        }
+    }
+
+    pub fn pipeline_cache_dir(self, pipeline_cache_dir: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            pipeline_cache_dir: Some(pipeline_cache_dir.into()),
             ..self
         }
     }
