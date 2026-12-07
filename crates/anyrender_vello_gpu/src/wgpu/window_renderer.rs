@@ -417,9 +417,9 @@ impl WindowRenderer for VelloGpuWindowRenderer {
         self.render_damaged(None, |painter, _| draw_fn(painter));
     }
 
-    fn render_damaged<F: FnOnce(&mut Self::ScenePainter<'_>, Option<kurbo::Rect>)>(
+    fn render_damaged<F: FnOnce(&mut Self::ScenePainter<'_>, Option<&[kurbo::Rect]>)>(
         &mut self,
-        damage: Option<kurbo::Rect>,
+        damage: Option<&[kurbo::Rect]>,
         draw_fn: F,
     ) {
         let RenderState::Active(state) = &mut self.render_state else {
@@ -430,9 +430,13 @@ impl WindowRenderer for VelloGpuWindowRenderer {
         let (width, height) = (render_surface.config.width, render_surface.config.height);
         // Draw only the damage when the last frame is still in the target, in whole pixels.
         let kept = self.config.keep_frames && state.frame_kept;
-        let damage = damage.filter(|_| kept).map(|rect| {
-            rect.expand()
-                .intersect(kurbo::Rect::new(0.0, 0.0, width as f64, height as f64))
+        let window = kurbo::Rect::new(0.0, 0.0, width as f64, height as f64);
+        let damage: Option<Vec<kurbo::Rect>> = damage.filter(|_| kept).map(|rects| {
+            rects
+                .iter()
+                .map(|rect| rect.expand().intersect(window))
+                .filter(|rect| rect.width() > 0.0 && rect.height() > 0.0)
+                .collect()
         });
 
         debug_timer!(timer, feature = "log_frame_times");
@@ -460,17 +464,19 @@ impl WindowRenderer for VelloGpuWindowRenderer {
             glyph_caching: self.config.glyph_caching,
         };
         if self.config.base_color != Color::TRANSPARENT {
-            scene_painter.fill(
-                peniko::Fill::NonZero,
-                kurbo::Affine::IDENTITY,
-                self.config.base_color,
-                None,
-                &damage.unwrap_or(kurbo::Rect::new(0., 0., width as f64, height as f64)),
-                AntiAliasing::Enabled,
-            );
+            for rect in damage.as_deref().unwrap_or(std::slice::from_ref(&window)) {
+                scene_painter.fill(
+                    peniko::Fill::NonZero,
+                    kurbo::Affine::IDENTITY,
+                    self.config.base_color,
+                    None,
+                    rect,
+                    AntiAliasing::Enabled,
+                );
+            }
         }
         // Regenerate the vello scene
-        draw_fn(&mut scene_painter, damage);
+        draw_fn(&mut scene_painter, damage.as_deref());
         timer.record_time("cmd");
 
         let Ok(texture_view) = render_surface.target_texture_view() else {
@@ -493,20 +499,25 @@ impl WindowRenderer for VelloGpuWindowRenderer {
         if let Some(gpu_timer) = &mut state.gpu_timer {
             gpu_timer.begin(&mut encoder);
         }
-        let cleared = damage.map(|rect| {
-            vello_common::geometry::RectU16::new(
-                rect.x0 as u16,
-                rect.y0 as u16,
-                rect.x1 as u16,
-                rect.y1 as u16,
-            )
+        let cleared: Option<Vec<_>> = damage.as_ref().map(|rects| {
+            rects
+                .iter()
+                .map(|rect| {
+                    vello_common::geometry::RectU16::new(
+                        rect.x0 as u16,
+                        rect.y0 as u16,
+                        rect.x1 as u16,
+                        rect.y1 as u16,
+                    )
+                })
+                .collect()
         });
         let mut options = RenderOptions::default();
         if let Some(cleared) = &cleared {
             // Everything else stays as the last frame drew it.
             options.target_init = TargetInit::Clear(ClearSettings::Rects {
                 color: peniko::color::AlphaColor::TRANSPARENT,
-                rects: std::slice::from_ref(cleared),
+                rects: cleared,
             });
         }
         state

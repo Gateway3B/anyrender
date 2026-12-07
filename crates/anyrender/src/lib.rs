@@ -159,19 +159,28 @@ pub trait WindowRenderer: RenderContext {
     fn is_pending(&self) -> bool {
         false
     }
+
+    /// Whether this renderer draws the backdrop filters of layers
+    /// ([`PaintScene::push_layer`]'s `backdrop_filter`). One that ignores them has nothing
+    /// to draw again inside a filtered layer when what is behind it changes.
+    fn draws_backdrop_filters(&self) -> bool {
+        false
+    }
+
     fn set_size(&mut self, width: u32, height: u32);
     fn render<F: FnOnce(&mut Self::ScenePainter<'_>)>(&mut self, draw_fn: F);
 
-    /// Like [`render`](Self::render), when only `damage` (physical pixels of the window)
-    /// changed since the last frame this renderer drew, or everything with `None`.
+    /// Like [`render`](Self::render), when only `damage` (rectangles in physical pixels of
+    /// the window, which may overlap) changed since the last frame this renderer drew, or
+    /// everything with `None`.
     ///
-    /// `draw_fn` is told what it has to paint: `Some` rectangle when the renderer kept the
-    /// last frame and will draw the scene over it with only that rectangle cleared (the
-    /// scene should then draw nothing outside it), or `None` when it needs the whole frame.
-    /// The default keeps nothing.
-    fn render_damaged<F: FnOnce(&mut Self::ScenePainter<'_>, Option<kurbo::Rect>)>(
+    /// `draw_fn` is told what it has to paint: `Some` rectangles when the renderer kept the
+    /// last frame and will draw the scene over it with only those cleared (the scene should
+    /// then draw nothing outside them), or `None` when it needs the whole frame. The
+    /// default keeps nothing.
+    fn render_damaged<F: FnOnce(&mut Self::ScenePainter<'_>, Option<&[kurbo::Rect]>)>(
         &mut self,
-        damage: Option<kurbo::Rect>,
+        damage: Option<&[kurbo::Rect]>,
         draw_fn: F,
     ) {
         let _ = damage;

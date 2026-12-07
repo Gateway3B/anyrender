@@ -240,6 +240,10 @@ impl SkiaWindowRenderer {}
 
 impl RenderContext for SkiaWindowRenderer {}
 impl WindowRenderer for SkiaWindowRenderer {
+    fn draws_backdrop_filters(&self) -> bool {
+        true
+    }
+
     type ScenePainter<'a>
         = SkiaScenePainter<'a>
     where
