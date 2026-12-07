@@ -261,6 +261,12 @@ impl<'s> SurfaceRenderer<'s> {
             .setColorspace(colorspace.as_deref());
     }
 
+    /// Whether frames are drawn to an intermediate texture, which keeps its contents from
+    /// one frame to the next, before being copied to the surface.
+    pub fn has_intermediate_texture(&self) -> bool {
+        self.intermediate_texture.is_some()
+    }
+
     pub fn clear_surface_texture(&mut self) {
         self.current_surface_texture = None;
     }

@@ -161,6 +161,22 @@ pub trait WindowRenderer: RenderContext {
     }
     fn set_size(&mut self, width: u32, height: u32);
     fn render<F: FnOnce(&mut Self::ScenePainter<'_>)>(&mut self, draw_fn: F);
+
+    /// Like [`render`](Self::render), when only `damage` (physical pixels of the window)
+    /// changed since the last frame this renderer drew, or everything with `None`.
+    ///
+    /// `draw_fn` is told what it has to paint: `Some` rectangle when the renderer kept the
+    /// last frame and will draw the scene over it with only that rectangle cleared (the
+    /// scene should then draw nothing outside it), or `None` when it needs the whole frame.
+    /// The default keeps nothing.
+    fn render_damaged<F: FnOnce(&mut Self::ScenePainter<'_>, Option<kurbo::Rect>)>(
+        &mut self,
+        damage: Option<kurbo::Rect>,
+        draw_fn: F,
+    ) {
+        let _ = damage;
+        self.render(|painter| draw_fn(painter, None));
+    }
 }
 
 /// Abstraction for rendering a scene to an image buffer.

@@ -22,6 +22,12 @@ pub struct VelloGpuRendererOptions {
     ///
     /// Note: Vello considers atlas-backed glyph caching experimental.
     pub glyph_caching: bool,
+    /// Whether to keep each frame, so that the next one can draw only what changed
+    /// ([`WindowRenderer::render_damaged`](anyrender::WindowRenderer::render_damaged)).
+    /// Frames are then drawn to a texture of their own and copied to the window.
+    ///
+    /// Defaults to `false`. Not on Apple platforms, which draw straight to the window.
+    pub keep_frames: bool,
 }
 
 impl Default for VelloGpuRendererOptions {
@@ -34,6 +40,7 @@ impl Default for VelloGpuRendererOptions {
             composite_alpha_mode: anyrender::CompositeAlphaMode::Auto,
             desired_maximum_frame_latency: 1,
             glyph_caching: false,
+            keep_frames: false,
         }
     }
 }
@@ -91,6 +98,13 @@ impl VelloGpuRendererOptions {
     pub fn glyph_caching(self, glyph_caching: bool) -> Self {
         Self {
             glyph_caching,
+            ..self
+        }
+    }
+
+    pub fn keep_frames(self, keep_frames: bool) -> Self {
+        Self {
+            keep_frames,
             ..self
         }
     }

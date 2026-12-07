@@ -8,8 +8,8 @@ use peniko::Color;
 use std::future::Future;
 use std::sync::Arc;
 use vello_gpu::{
-    RenderOptions, RenderSize, RenderTarget, RenderTargetConfig, Renderer as VelloGpuRenderer,
-    Resources, Scene as VelloGpuScene,
+    ClearSettings, RenderOptions, RenderSize, RenderTarget, RenderTargetConfig,
+    Renderer as VelloGpuRenderer, Resources, Scene as VelloGpuScene, TargetInit,
 };
 use wgpu::{
     CommandEncoderDescriptor, CompositeAlphaMode, Features, PresentMode, Texture, TextureFormat,
@@ -29,6 +29,12 @@ fn spawn_init<F: Future<Output = ()> + 'static>(f: F) {
     wasm_bindgen_futures::spawn_local(f);
 }
 
+/// Whether frames are drawn to a texture of their own (kept between frames) rather than
+/// to the window's.
+fn render_surface_has_target(render_surface: &SurfaceRenderer<'static>) -> bool {
+    render_surface.has_intermediate_texture()
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_init<F: Future<Output = ()>>(f: F) {
     pollster::block_on(f);
@@ -40,6 +46,9 @@ struct ActiveRenderState {
     depth_texture_view: TextureView,
     texture_bindings: ExternalTextures,
     render_surface: SurfaceRenderer<'static>,
+    /// Whether the target texture holds the last frame drawn, so that the next can draw
+    /// only what changed (with `keep_frames`).
+    frame_kept: bool,
     #[cfg(feature = "log_frame_times")]
     gpu_timer: Option<super::gpu_timer::GpuTimer>,
 }
@@ -227,6 +236,7 @@ impl WindowRenderer for VelloGpuWindowRenderer {
             }
         };
         let desired_maximum_frame_latency = self.config.desired_maximum_frame_latency;
+        let keep_frames = self.config.keep_frames;
         let existing_device_handle = self
             .wgpu_context
             .find_compatible_device_handle(Some(&surface));
@@ -280,17 +290,24 @@ impl WindowRenderer for VelloGpuWindowRenderer {
             // `PostMultiplied` (straight alpha) needs conversion, which routes
             // through an intermediate texture (using the renderer's target
             // format) that is un-premultiplied while blitting to the surface.
+            //
+            // Kept frames need a target that outlives the frame: a swapchain texture's
+            // contents are undefined each time it is acquired.
             #[cfg(not(target_vendor = "apple"))]
-            let intermediate_texture = (composite_alpha_mode == CompositeAlphaMode::PostMultiplied)
-                .then(|| {
+            let intermediate_texture = {
+                let unpremultiply = composite_alpha_mode == CompositeAlphaMode::PostMultiplied;
+                (unpremultiply || keep_frames).then(|| {
                     use wgpu::TextureUsages;
                     use wgpu_context::{AlphaConversion, TextureConfiguration};
                     TextureConfiguration {
                         usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
                         format: DEFAULT_TEXTURE_FORMAT,
-                        alpha_conversion: Some(AlphaConversion::Unpremultiply),
+                        alpha_conversion: unpremultiply.then_some(AlphaConversion::Unpremultiply),
                     }
-                });
+                })
+            };
+            #[cfg(target_vendor = "apple")]
+            let _ = keep_frames;
 
             // Apple is almost guaranteed to be premultiplied
             // TODO: Remove below once gfx-rs/wgpu#9896 gets fixed
@@ -340,6 +357,7 @@ impl WindowRenderer for VelloGpuWindowRenderer {
                     resources,
                     depth_texture_view,
                     render_surface,
+                    frame_kept: false,
                     texture_bindings: ExternalTextures::default(),
                 },
             });
@@ -385,6 +403,7 @@ impl WindowRenderer for VelloGpuWindowRenderer {
             );
             if let RenderState::Active(active) = &mut self.render_state {
                 active.render_surface.resize(width, height);
+                active.frame_kept = false;
                 active.depth_texture_view =
                     active.renderer.create_depth_texture_view(&RenderSize {
                         width: width as u16,
@@ -395,11 +414,26 @@ impl WindowRenderer for VelloGpuWindowRenderer {
     }
 
     fn render<F: FnOnce(&mut Self::ScenePainter<'_>)>(&mut self, draw_fn: F) {
+        self.render_damaged(None, |painter, _| draw_fn(painter));
+    }
+
+    fn render_damaged<F: FnOnce(&mut Self::ScenePainter<'_>, Option<kurbo::Rect>)>(
+        &mut self,
+        damage: Option<kurbo::Rect>,
+        draw_fn: F,
+    ) {
         let RenderState::Active(state) = &mut self.render_state else {
             return;
         };
 
         let render_surface = &mut state.render_surface;
+        let (width, height) = (render_surface.config.width, render_surface.config.height);
+        // Draw only the damage when the last frame is still in the target, in whole pixels.
+        let kept = self.config.keep_frames && state.frame_kept;
+        let damage = damage.filter(|_| kept).map(|rect| {
+            rect.expand()
+                .intersect(kurbo::Rect::new(0.0, 0.0, width as f64, height as f64))
+        });
 
         debug_timer!(timer, feature = "log_frame_times");
 
@@ -431,17 +465,12 @@ impl WindowRenderer for VelloGpuWindowRenderer {
                 kurbo::Affine::IDENTITY,
                 self.config.base_color,
                 None,
-                &kurbo::Rect::new(
-                    0.,
-                    0.,
-                    render_surface.config.width as f64,
-                    render_surface.config.height as f64,
-                ),
+                &damage.unwrap_or(kurbo::Rect::new(0., 0., width as f64, height as f64)),
                 AntiAliasing::Enabled,
             );
         }
         // Regenerate the vello scene
-        draw_fn(&mut scene_painter);
+        draw_fn(&mut scene_painter, damage);
         timer.record_time("cmd");
 
         let Ok(texture_view) = render_surface.target_texture_view() else {
@@ -464,6 +493,22 @@ impl WindowRenderer for VelloGpuWindowRenderer {
         if let Some(gpu_timer) = &mut state.gpu_timer {
             gpu_timer.begin(&mut encoder);
         }
+        let cleared = damage.map(|rect| {
+            vello_common::geometry::RectU16::new(
+                rect.x0 as u16,
+                rect.y0 as u16,
+                rect.x1 as u16,
+                rect.y1 as u16,
+            )
+        });
+        let mut options = RenderOptions::default();
+        if let Some(cleared) = &cleared {
+            // Everything else stays as the last frame drew it.
+            options.target_init = TargetInit::Clear(ClearSettings::Rects {
+                color: peniko::color::AlphaColor::TRANSPARENT,
+                rects: std::slice::from_ref(cleared),
+            });
+        }
         state
             .renderer
             .render(
@@ -475,9 +520,12 @@ impl WindowRenderer for VelloGpuWindowRenderer {
                     depth_view: Some(&state.depth_texture_view),
                 },
                 state.texture_bindings.bindings(),
-                RenderOptions::default(),
+                options,
             )
             .expect("failed to render to texture");
+        // The target is the kept texture: it now holds this frame, whether or not it
+        // reaches the window.
+        state.frame_kept = self.config.keep_frames && render_surface_has_target(render_surface);
         ImageManager::new(
             &mut state.resources,
             render_surface.device(),
