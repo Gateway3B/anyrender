@@ -722,6 +722,7 @@ impl WindowRenderer for VelloGpuWindowRenderer {
         if let Some(gpu_timer) = &mut state.gpu_timer {
             gpu_timer.shifted(&mut encoder);
         }
+        timer.record_time("move");
         if let Some(groups) = &patches {
             draw_patches(
                 &mut state.renderer,
@@ -776,6 +777,12 @@ impl WindowRenderer for VelloGpuWindowRenderer {
         state.frame_kept = self.config.keep_frames && render_surface_has_target(render_surface);
         if let Some(spare) = &mut state.spare {
             spare.note_drawn(damage.as_deref().filter(|_| state.frame_kept));
+        } else if state.frame_kept {
+            ensure_spare(
+                render_surface.device(),
+                texture_view.texture(),
+                &mut state.spare,
+            );
         }
         ImageManager::new(
             &mut state.resources,
@@ -789,6 +796,7 @@ impl WindowRenderer for VelloGpuWindowRenderer {
         if let Some(gpu_timer) = &mut state.gpu_timer {
             gpu_timer.end(&mut encoder);
         }
+        timer.record_time("draw");
         render_surface.queue().submit([encoder.finish()]);
         #[cfg(feature = "log_frame_times")]
         if let Some(gpu_timer) = &mut state.gpu_timer {
@@ -840,6 +848,39 @@ impl Spare {
     }
 }
 
+/// `spare`, made (or made again) to match `target` if it does not: a new one lacks
+/// everything. Making a texture the size of the window took 17 ms on a Mali-G71, so the
+/// renderer makes it once a frame is kept, before the first scroll needs it.
+fn ensure_spare<'a>(
+    device: &wgpu::Device,
+    target: &wgpu::Texture,
+    spare: &'a mut Option<Spare>,
+) -> &'a mut Spare {
+    let fits = spare.as_ref().is_some_and(|spare| {
+        let texture = spare.view.texture();
+        texture.size() == target.size()
+            && texture.format() == target.format()
+            && texture.usage() == target.usage()
+    });
+    if !fits {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Kept frame (spare)"),
+            size: target.size(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: target.format(),
+            usage: target.usage(),
+            view_formats: &[],
+        });
+        *spare = Some(Spare {
+            view: texture.create_view(&TextureViewDescriptor::default()),
+            stale: None,
+        });
+    }
+    spare.as_mut().expect("made above")
+}
+
 /// Make `spare` (made, or made again, to match `target`) what `target` shows with what it
 /// shows inside `rect` moved by (`dx`, `dy`) pixels, within `rect`, for it to take the
 /// target's place. Moving inside one texture would copy the region twice, through a
@@ -867,29 +908,7 @@ fn move_into_spare(
     if sx1 <= sx0 || sy1 <= sy0 {
         return None;
     }
-    let fits = spare.as_ref().is_some_and(|spare| {
-        let texture = spare.view.texture();
-        texture.size() == target.size()
-            && texture.format() == target.format()
-            && texture.usage() == target.usage()
-    });
-    if !fits {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Kept frame (spare)"),
-            size: target.size(),
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: target.format(),
-            usage: target.usage(),
-            view_formats: &[],
-        });
-        *spare = Some(Spare {
-            view: texture.create_view(&TextureViewDescriptor::default()),
-            stale: None,
-        });
-    }
-    let spare = spare.as_mut().expect("made above");
+    let spare = ensure_spare(device, target, spare);
     let copy = |encoder: &mut wgpu::CommandEncoder, from: (i64, i64), to: (i64, i64), size| {
         let at = |texture, (x, y): (i64, i64)| wgpu::TexelCopyTextureInfo {
             texture,
@@ -998,9 +1017,10 @@ fn draw_patches(
     bindings: &vello_gpu::TextureBindings,
     groups: &[DamageGroup],
 ) {
-    /// Patch sizes round up to this, so that a strip a few pixels taller or shorter than
-    /// the last frame's reuses its texture.
-    const STEP: u32 = 16;
+    /// Patch sizes round up to a power of two, at least this, so that a frame's patches
+    /// reuse the last frames' textures: making a texture took several milliseconds on a
+    /// Mali-G71, and a scroll's strip is a little taller or shorter every frame.
+    const MIN_SIZE: u32 = 64;
     /// Patches start on vello's grid of 4 by 4 pixel tiles, so that no tile is split
     /// between two of them.
     const TILE: u32 = 4;
@@ -1008,8 +1028,8 @@ fn draw_patches(
     for (bounds, rects) in groups {
         let x0 = bounds.x0 as u32 / TILE * TILE;
         let y0 = bounds.y0 as u32 / TILE * TILE;
-        let width = (bounds.x1 as u32 - x0).div_ceil(STEP) * STEP;
-        let height = (bounds.y1 as u32 - y0).div_ceil(STEP) * STEP;
+        let width = (bounds.x1 as u32 - x0).next_power_of_two().max(MIN_SIZE);
+        let height = (bounds.y1 as u32 - y0).next_power_of_two().max(MIN_SIZE);
         let index = match (0..pool.len())
             .find(|&i| !used[i] && pool[i].width() == width && pool[i].height() == height)
         {
