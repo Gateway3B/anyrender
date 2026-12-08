@@ -293,6 +293,79 @@ pub struct VelloGpuScenePainter<'s> {
     pub(crate) image_manager: ImageManager<'s>,
     pub(crate) device_handle: &'s DeviceHandle,
     pub(crate) glyph_caching: bool,
+    /// Scenes to render into textures before the frame (`render_to_resource`), where the
+    /// painter belongs to a renderer that does that.
+    pub(crate) offscreen: Option<Offscreen>,
+}
+
+/// The textures a frame's painter asked for, rendered by its window renderer before the
+/// frame itself, in the renderer's target format.
+pub(crate) struct Offscreen {
+    pub(crate) format: TextureFormat,
+    pub(crate) renders: Vec<OffscreenRender>,
+}
+
+/// Render each recorded scene into its texture, recording the commands into `encoder`
+/// ahead of whatever is recorded after.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_offscreen(
+    renders: impl IntoIterator<Item = OffscreenRender>,
+    renderer: &mut vello_gpu::Renderer,
+    image_manager: ImageManager<'_>,
+    device_handle: &DeviceHandle,
+    encoder: &mut wgpu::CommandEncoder,
+    level: vello_common::fearless_simd::Level,
+    glyph_caching: bool,
+) {
+    let ImageManager {
+        resources,
+        device,
+        queue,
+        cache,
+        texture_bindings,
+    } = image_manager;
+    for render in renders {
+        let mut scene = vello_gpu::Scene::new_with(render.width, render.height, level);
+        let mut painter = VelloGpuScenePainter {
+            scene: &mut scene,
+            layer_stack: Vec::new(),
+            image_manager: ImageManager {
+                resources: &mut *resources,
+                device,
+                queue,
+                cache: &mut *cache,
+                texture_bindings: &mut *texture_bindings,
+            },
+            device_handle,
+            glyph_caching,
+            offscreen: None,
+        };
+        render.scene.replay(&mut painter, Affine::IDENTITY);
+        let depth_view = renderer.create_depth_texture_view(&vello_gpu::RenderSize {
+            width: render.width,
+            height: render.height,
+        });
+        // On an error the texture stays transparent: the frame draws nothing there.
+        let _ = renderer.render(
+            &scene,
+            resources,
+            encoder,
+            vello_gpu::RenderTarget {
+                view: &render.view,
+                depth_view: Some(&depth_view),
+            },
+            texture_bindings.bindings(),
+            vello_gpu::RenderOptions::default(),
+        );
+    }
+}
+
+/// A recorded scene and the texture it is to be rendered into.
+pub(crate) struct OffscreenRender {
+    pub(crate) scene: anyrender::recording::Scene,
+    pub(crate) view: TextureView,
+    pub(crate) width: u16,
+    pub(crate) height: u16,
 }
 
 impl VelloGpuScenePainter<'_> {
@@ -316,6 +389,7 @@ impl VelloGpuScenePainter<'_> {
             image_manager,
             device_handle,
             glyph_caching: false,
+            offscreen: None,
         }
     }
 
@@ -370,6 +444,47 @@ impl RenderContext for VelloGpuScenePainter<'_> {
 
     fn renderer_specific_context(&self) -> Option<Box<dyn std::any::Any>> {
         Some(Box::new(self.device_handle.clone()) as _)
+    }
+
+    fn render_to_resource(
+        &mut self,
+        scene: &anyrender::recording::Scene,
+        width: u32,
+        height: u32,
+    ) -> Option<ResourceId> {
+        let offscreen = self.offscreen.as_mut()?;
+        let device = self.image_manager.device;
+        let max = device
+            .limits()
+            .max_texture_dimension_2d
+            .min(u32::from(u16::MAX));
+        if width == 0 || height == 0 || width > max || height > max {
+            return None;
+        }
+        let texture = device.create_texture(&TextureDescriptor {
+            label: Some("anyrender_vello_gpu offscreen"),
+            size: Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: offscreen.format,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&TextureViewDescriptor::default());
+        let id = ResourceId::new();
+        self.image_manager.texture_bindings.insert(id, view.clone());
+        offscreen.renders.push(OffscreenRender {
+            scene: scene.clone(),
+            view,
+            width: width as u16,
+            height: height as u16,
+        });
+        Some(id)
     }
 }
 
@@ -771,6 +886,160 @@ mod glyph_origin_snap_tests {
     fn skips_rotated_runs() {
         assert!(
             GlyphOriginSnap::core_graphics(Affine::rotate(0.3), 16.0, kurbo::Vec2::ZERO).is_none()
+        );
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use anyrender::AntiAliasing;
+    use wgpu_context::{BufferRenderer, BufferRendererConfig};
+
+    const SIZE: u32 = 64;
+
+    /// A shape drawn through `render_to_resource` matches the same shape drawn directly,
+    /// half-transparent edges and all (the texture is premultiplied, as the frame is).
+    #[test]
+    fn a_scene_drawn_from_its_texture_matches_drawing_it() {
+        let instance = wgpu::Instance::default();
+        let Ok(handle) = pollster::block_on(DeviceHandle::new_from_compatible_surface(
+            instance, None, None, None,
+        )) else {
+            eprintln!("Skipping GPU offscreen test: no adapter/device available");
+            return;
+        };
+        let format = TextureFormat::Rgba8Unorm;
+        let (mut renderer, mut resources) = vello_gpu::Renderer::new(
+            &handle.device,
+            &handle.queue,
+            &vello_gpu::RenderTargetConfig {
+                format,
+                width: SIZE as u16,
+                height: SIZE as u16,
+            },
+        );
+        let mut cache = ImageCache::default();
+        let mut textures = ExternalTextures::default();
+
+        let mut recording = anyrender::Scene::new();
+        recording.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(200, 40, 20, 128),
+            None,
+            &kurbo::Circle::new((20.3, 18.7), 14.2),
+            AntiAliasing::Enabled,
+        );
+        let at = Affine::translate((9.0, 13.0));
+
+        let mut frames = Vec::new();
+        for through_texture in [false, true] {
+            let target = BufferRenderer::new(
+                BufferRendererConfig {
+                    width: SIZE,
+                    height: SIZE,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                },
+                handle.clone(),
+                0,
+            );
+            let mut scene = vello_gpu::Scene::new(SIZE as u16, SIZE as u16);
+            let mut painter = VelloGpuScenePainter::new(
+                &mut scene,
+                ImageManager::new(
+                    &mut resources,
+                    &handle.device,
+                    &handle.queue,
+                    &mut cache,
+                    &mut textures,
+                ),
+                &handle,
+            );
+            painter.offscreen = Some(Offscreen {
+                format,
+                renders: Vec::new(),
+            });
+            painter.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::WHITE,
+                None,
+                &Rect::new(0.0, 0.0, f64::from(SIZE), f64::from(SIZE)),
+                AntiAliasing::Enabled,
+            );
+            if through_texture {
+                let id = painter
+                    .render_to_resource(&recording, 40, 40)
+                    .expect("the painter renders offscreen");
+                painter.fill(
+                    Fill::NonZero,
+                    at,
+                    PaintRef::Resource(ImageBrush {
+                        image: id,
+                        sampler: Default::default(),
+                    }),
+                    None,
+                    &Rect::new(0.0, 0.0, 40.0, 40.0),
+                    AntiAliasing::Enabled,
+                );
+            } else {
+                recording.replay(&mut painter, at);
+            }
+            let renders = painter.offscreen.take().unwrap().renders;
+            drop(painter);
+            let mut encoder = handle.device.create_command_encoder(&Default::default());
+            render_offscreen(
+                renders,
+                &mut renderer,
+                ImageManager::new(
+                    &mut resources,
+                    &handle.device,
+                    &handle.queue,
+                    &mut cache,
+                    &mut textures,
+                ),
+                &handle,
+                &mut encoder,
+                vello_gpu::RenderSettings::default().level(),
+                false,
+            );
+            let depth = renderer.create_depth_texture_view(&vello_gpu::RenderSize {
+                width: SIZE as u16,
+                height: SIZE as u16,
+            });
+            renderer
+                .render(
+                    &scene,
+                    &mut resources,
+                    &mut encoder,
+                    vello_gpu::RenderTarget {
+                        view: &target.target_texture_view(),
+                        depth_view: Some(&depth),
+                    },
+                    textures.bindings(),
+                    vello_gpu::RenderOptions::default(),
+                )
+                .unwrap();
+            handle.queue.submit([encoder.finish()]);
+            let mut pixels = vec![0; (SIZE * SIZE * 4) as usize];
+            target.copy_texture_to_buffer(&mut pixels);
+            frames.push(pixels);
+        }
+        let worst = frames[0]
+            .iter()
+            .zip(&frames[1])
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap();
+        let tinted = frames[1].chunks_exact(4).filter(|p| p[1] < 200).count();
+        assert!(
+            tinted > 300,
+            "the texture drew nothing ({tinted} tinted pixels)"
+        );
+        assert!(
+            worst <= 3,
+            "the texture differs from the scene by up to {worst}"
         );
     }
 }

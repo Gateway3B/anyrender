@@ -17,7 +17,7 @@ use wgpu::{
 };
 use wgpu_context::{DeviceHandle, SurfaceRenderer, SurfaceRendererConfiguration, WGPUContext};
 
-use super::scene::{ExternalTextures, ImageManager, VelloGpuScenePainter};
+use super::scene::{ExternalTextures, ImageManager, Offscreen, VelloGpuScenePainter};
 use crate::common::{ImageCache, VelloGpuRendererOptions};
 
 /// Drive the wgpu init future. On wasm32 we spawn it onto the JS microtask
@@ -577,6 +577,10 @@ impl WindowRenderer for VelloGpuWindowRenderer {
             image_manager,
             device_handle: &render_surface.device_handle,
             glyph_caching: self.config.glyph_caching,
+            offscreen: Some(Offscreen {
+                format: DEFAULT_TEXTURE_FORMAT,
+                renders: Vec::new(),
+            }),
         };
         if self.config.base_color != Color::TRANSPARENT {
             for rect in damage.as_deref().unwrap_or(std::slice::from_ref(&window)) {
@@ -592,7 +596,27 @@ impl WindowRenderer for VelloGpuWindowRenderer {
         }
         // Regenerate the vello scene
         draw_fn(&mut scene_painter, damage.as_deref());
+        let offscreen = scene_painter.offscreen.take().map(|o| o.renders);
         timer.record_time("cmd");
+
+        // The textures this frame draws, rendered first (into the same encoder, so before
+        // the frame on the GPU too).
+        super::scene::render_offscreen(
+            offscreen.into_iter().flatten(),
+            &mut state.renderer,
+            ImageManager {
+                resources: &mut state.resources,
+                device: render_surface.device(),
+                queue: render_surface.queue(),
+                cache: &mut self.cached_images,
+                texture_bindings: &mut state.texture_bindings,
+            },
+            &render_surface.device_handle,
+            &mut encoder,
+            self.config.render_settings.level(),
+            self.config.glyph_caching,
+        );
+        timer.record_time("offscreen");
 
         let Ok(texture_view) = render_surface.target_texture_view() else {
             // Skip frame in case of error getting surface texture

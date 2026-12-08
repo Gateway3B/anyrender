@@ -109,6 +109,24 @@ pub trait RenderContext {
         let _ = resource_id;
     }
 
+    /// Render `scene` once into a texture of its own, `width` by `height` device pixels
+    /// from its origin, transparent where it draws nothing, and register it as a resource
+    /// that a [`Paint::Resource`] brush draws.
+    ///
+    /// Drawing the texture again costs one textured fill, where replaying the scene costs
+    /// every command in it again: for content that moves or fades but does not change (a
+    /// view transition's snapshots). `None` where the renderer cannot; draw the scene
+    /// itself then. Unregister the resource when done with it.
+    fn render_to_resource(
+        &mut self,
+        scene: &recording::Scene,
+        width: u32,
+        height: u32,
+    ) -> Option<ResourceId> {
+        let _ = (scene, width, height);
+        None
+    }
+
     /// Return a type-erased context type that is passed to custom widgets
     /// in order to enable them to render renderer-specific content
     fn renderer_specific_context(&self) -> Option<Box<dyn Any>> {
