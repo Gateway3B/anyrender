@@ -193,9 +193,10 @@ pub trait WindowRenderer: RenderContext {
     /// everything with `None`.
     ///
     /// `draw_fn` is told what it has to paint: `Some` rectangles when the renderer kept the
-    /// last frame and will draw the scene over it with only those cleared (the scene should
-    /// then draw nothing outside them), or `None` when it needs the whole frame. The
-    /// default keeps nothing.
+    /// last frame and will draw the scene over it with only those cleared, or `None` when
+    /// it needs the whole frame. With rectangles, the renderer keeps what the scene draws
+    /// to them (the scene need not clip), and the scene can leave out what lies wholly
+    /// outside them. The default keeps nothing.
     fn render_damaged<F: FnOnce(&mut Self::ScenePainter<'_>, Option<&[kurbo::Rect]>)>(
         &mut self,
         damage: Option<&[kurbo::Rect]>,

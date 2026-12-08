@@ -110,6 +110,9 @@ struct ActiveRenderState {
     /// Where a shift copies the region through: a texture cannot be copied onto an
     /// overlapping part of itself.
     shift_scratch: Option<wgpu::Texture>,
+    /// Small textures a kept frame's damage is drawn into before it is copied into the
+    /// target (see `draw_patches`), reused from frame to frame.
+    patches: Vec<wgpu::Texture>,
     #[cfg(feature = "log_frame_times")]
     gpu_timer: Option<super::gpu_timer::GpuTimer>,
 }
@@ -464,6 +467,7 @@ impl WindowRenderer for VelloGpuWindowRenderer {
                     frame_kept: false,
                     pending_shift: None,
                     shift_scratch: None,
+                    patches: Vec::new(),
                     texture_bindings,
                 },
             });
@@ -533,6 +537,7 @@ impl WindowRenderer for VelloGpuWindowRenderer {
                 active.frame_kept = false;
                 active.pending_shift = None;
                 active.shift_scratch = None;
+                active.patches.clear();
                 active.depth_texture_view =
                     active.renderer.create_depth_texture_view(&RenderSize {
                         width: width as u16,
@@ -611,6 +616,26 @@ impl WindowRenderer for VelloGpuWindowRenderer {
                 renders: Vec::new(),
             }),
         };
+        // A kept frame's damage is drawn into small textures (patches) and copied into
+        // place: a render pass over the whole target loads and stores all of it (on a tiled
+        // GPU, the whole screen's memory), however little it draws. The copies keep the
+        // scene to the damage; drawn into the target instead, it is clipped to it.
+        // Measuring: `no-patch` in the paint-skip list draws into the target.
+        #[cfg(feature = "log_frame_times")]
+        let patches_on = !paint_skip_lists("no-patch");
+        #[cfg(not(feature = "log_frame_times"))]
+        let patches_on = true;
+        let patches = damage
+            .as_deref()
+            .filter(|_| patches_on)
+            .and_then(|rects| plan_patches(rects, width, height));
+        let clipped = match (&damage, &patches) {
+            (Some(rects), None) => {
+                clip_to_damage(&mut scene_painter, rects);
+                true
+            }
+            _ => false,
+        };
         if self.config.base_color != Color::TRANSPARENT {
             for rect in damage.as_deref().unwrap_or(std::slice::from_ref(&window)) {
                 scene_painter.fill(
@@ -625,6 +650,9 @@ impl WindowRenderer for VelloGpuWindowRenderer {
         }
         // Regenerate the vello scene
         draw_fn(&mut scene_painter, damage.as_deref());
+        if clipped {
+            scene_painter.pop_layer();
+        }
         let offscreen = scene_painter.offscreen.take().map(|o| o.renders);
         timer.record_time("cmd");
 
@@ -685,41 +713,55 @@ impl WindowRenderer for VelloGpuWindowRenderer {
         if let Some(gpu_timer) = &mut state.gpu_timer {
             gpu_timer.shifted(&mut encoder);
         }
-        let cleared: Option<Vec<_>> = damage.as_ref().map(|rects| {
-            rects
-                .iter()
-                .map(|rect| {
-                    vello_common::geometry::RectU16::new(
-                        rect.x0 as u16,
-                        rect.y0 as u16,
-                        rect.x1 as u16,
-                        rect.y1 as u16,
-                    )
-                })
-                .collect()
-        });
-        let mut options = RenderOptions::default();
-        if let Some(cleared) = &cleared {
-            // Everything else stays as the last frame drew it.
-            options.target_init = TargetInit::Clear(ClearSettings::Rects {
-                color: peniko::color::AlphaColor::TRANSPARENT,
-                rects: cleared,
-            });
-        }
-        state
-            .renderer
-            .render(
+        if let Some(groups) = &patches {
+            draw_patches(
+                &mut state.renderer,
                 &self.scene,
                 &mut state.resources,
                 &mut encoder,
-                RenderTarget {
-                    view: &texture_view,
-                    depth_view: Some(&state.depth_texture_view),
-                },
+                render_surface.device(),
+                texture_view.texture(),
+                &mut state.patches,
                 state.texture_bindings.bindings(),
-                options,
-            )
-            .expect("failed to render to texture");
+                groups,
+            );
+        } else {
+            let cleared: Option<Vec<_>> = damage.as_ref().map(|rects| {
+                rects
+                    .iter()
+                    .map(|rect| {
+                        vello_common::geometry::RectU16::new(
+                            rect.x0 as u16,
+                            rect.y0 as u16,
+                            rect.x1 as u16,
+                            rect.y1 as u16,
+                        )
+                    })
+                    .collect()
+            });
+            let mut options = RenderOptions::default();
+            if let Some(cleared) = &cleared {
+                // Everything else stays as the last frame drew it.
+                options.target_init = TargetInit::Clear(ClearSettings::Rects {
+                    color: peniko::color::AlphaColor::TRANSPARENT,
+                    rects: cleared,
+                });
+            }
+            state
+                .renderer
+                .render(
+                    &self.scene,
+                    &mut state.resources,
+                    &mut encoder,
+                    RenderTarget {
+                        view: &texture_view,
+                        depth_view: Some(&state.depth_texture_view),
+                    },
+                    state.texture_bindings.bindings(),
+                    options,
+                )
+                .expect("failed to render to texture");
+        }
         // The target is the kept texture: it now holds this frame, whether or not it
         // reaches the window.
         state.frame_kept = self.config.keep_frames && render_surface_has_target(render_surface);
@@ -824,4 +866,186 @@ fn shift_texture(
         at(target, sx0 + dx, sy0 + dy),
         extent,
     );
+}
+
+/// The patches to draw `damage` (whole pixels, inside a `width` by `height` target) in:
+/// rectangles near each other share one (see `group_damage`). `None` when they would cover
+/// so much of the target that drawing into it costs no more.
+fn plan_patches(damage: &[kurbo::Rect], width: u32, height: u32) -> Option<Vec<DamageGroup>> {
+    let groups = group_damage(damage);
+    let area: f64 = groups.iter().map(|(bounds, _)| bounds.area()).sum();
+    (area <= width as f64 * height as f64 * 0.5).then_some(groups)
+}
+
+/// Keep what `painter` draws next to `damage`, until the layer is popped.
+fn clip_to_damage(painter: &mut impl PaintScene, damage: &[kurbo::Rect]) {
+    // One rectangle clips as a rectangle, which vello_gpu does without masking what is
+    // drawn; a path clip turns every fill under it into alpha strips across the damage
+    if let [rect] = damage {
+        painter.push_clip_layer(peniko::Fill::NonZero, kurbo::Affine::IDENTITY, rect);
+    } else {
+        let mut clip = kurbo::BezPath::new();
+        for rect in damage {
+            clip.extend(kurbo::Shape::path_elements(rect, 0.1));
+        }
+        painter.push_clip_layer(peniko::Fill::NonZero, kurbo::Affine::IDENTITY, &clip);
+    }
+}
+
+/// Damage rectangles drawn in one patch, and their bounds.
+type DamageGroup = (kurbo::Rect, Vec<kurbo::Rect>);
+
+/// Draw `scene` into a patch for each of `groups`, a small texture cleared and drawn
+/// whole, and copy each damaged rectangle into `target`.
+#[allow(clippy::too_many_arguments)]
+fn draw_patches(
+    renderer: &mut VelloGpuRenderer,
+    scene: &VelloGpuScene,
+    resources: &mut Resources,
+    encoder: &mut wgpu::CommandEncoder,
+    device: &wgpu::Device,
+    target: &wgpu::Texture,
+    pool: &mut Vec<wgpu::Texture>,
+    bindings: &vello_gpu::TextureBindings,
+    groups: &[DamageGroup],
+) {
+    /// Patch sizes round up to this, so that a strip a few pixels taller or shorter than
+    /// the last frame's reuses its texture.
+    const STEP: u32 = 16;
+    /// Patches start on vello's grid of 4 by 4 pixel tiles, so that no tile is split
+    /// between two of them.
+    const TILE: u32 = 4;
+    let mut used = vec![false; pool.len()];
+    for (bounds, rects) in groups {
+        let x0 = bounds.x0 as u32 / TILE * TILE;
+        let y0 = bounds.y0 as u32 / TILE * TILE;
+        let width = (bounds.x1 as u32 - x0).div_ceil(STEP) * STEP;
+        let height = (bounds.y1 as u32 - y0).div_ceil(STEP) * STEP;
+        let index = match (0..pool.len())
+            .find(|&i| !used[i] && pool[i].width() == width && pool[i].height() == height)
+        {
+            Some(index) => index,
+            None => {
+                pool.push(device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("Damage patch"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: target.format(),
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                }));
+                used.push(false);
+                pool.len() - 1
+            }
+        };
+        used[index] = true;
+        let patch = &pool[index];
+        let view = patch.create_view(&TextureViewDescriptor::default());
+        // Cleared to transparent, as the damage of the target would be
+        let mut options = RenderOptions::default();
+        options.target_init = TargetInit::Clear(ClearSettings::Viewport {
+            color: peniko::color::AlphaColor::TRANSPARENT,
+        });
+        options.offset = (-(x0 as i32), -(y0 as i32));
+        renderer
+            .render(
+                scene,
+                resources,
+                encoder,
+                RenderTarget {
+                    view: &view,
+                    depth_view: None,
+                },
+                bindings,
+                options,
+            )
+            .expect("failed to render a damage patch");
+        let at = |texture, x: u32, y: u32| wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d { x, y, z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        };
+        for rect in rects {
+            let (x, y) = (rect.x0 as u32, rect.y0 as u32);
+            encoder.copy_texture_to_texture(
+                at(patch, x - x0, y - y0),
+                at(target, x, y),
+                wgpu::Extent3d {
+                    width: rect.width() as u32,
+                    height: rect.height() as u32,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+    // Patches of sizes this frame did not need, once there are many
+    if pool.len() > 8 {
+        let mut used = used.into_iter();
+        pool.retain(|_| used.next().unwrap_or(false));
+    }
+}
+
+/// `damage` (whole pixels) in groups, each with its bounds: rectangles whose bounds would
+/// cover little more than they do share one.
+fn group_damage(damage: &[kurbo::Rect]) -> Vec<DamageGroup> {
+    // How much more than its rectangles a group's bounds may cover: a patch of its own
+    // costs a render pass and a scene preparation
+    let slack = |covered: f64| (64.0 * 64.0f64).max(covered * 0.25);
+    let mut groups: Vec<(kurbo::Rect, Vec<kurbo::Rect>, f64)> = damage
+        .iter()
+        .filter(|rect| rect.width() > 0.0 && rect.height() > 0.0)
+        .map(|rect| (*rect, vec![*rect], rect.area()))
+        .collect();
+    // Many small rectangles: one group, rather than a slow search
+    if groups.len() > 48 {
+        let bounds = groups
+            .iter()
+            .fold(groups[0].0, |bounds, group| bounds.union(group.0));
+        return vec![(bounds, damage.to_vec())];
+    }
+    loop {
+        let mut best: Option<(usize, usize, f64)> = None;
+        for i in 0..groups.len() {
+            for j in i + 1..groups.len() {
+                let covered = groups[i].2 + groups[j].2;
+                let waste = groups[i].0.union(groups[j].0).area() - covered;
+                if waste <= slack(covered) && best.is_none_or(|(_, _, least)| waste < least) {
+                    best = Some((i, j, waste));
+                }
+            }
+        }
+        let Some((i, j, _)) = best else {
+            break;
+        };
+        let (bounds, rects, covered) = groups.swap_remove(j);
+        groups[i].0 = groups[i].0.union(bounds);
+        groups[i].1.extend(rects);
+        groups[i].2 += covered;
+    }
+    groups
+        .into_iter()
+        .map(|(bounds, rects, _)| (bounds, rects))
+        .collect()
+}
+
+/// Whether the paint-skip list (`BLITZ_PAINT_SKIP`, or on Android `files/paint-skip` in the
+/// app's data, as Blitz's paint timing reads it) names `kind`: a measuring switch.
+#[cfg(feature = "log_frame_times")]
+fn paint_skip_lists(kind: &str) -> bool {
+    let list = std::env::var("BLITZ_PAINT_SKIP").ok().or_else(|| {
+        let package = std::fs::read_to_string("/proc/self/cmdline").ok()?;
+        let package = package.trim_end_matches('\0');
+        std::fs::read_to_string(format!("/data/data/{package}/files/paint-skip")).ok()
+    });
+    list.is_some_and(|list| list.split_whitespace().any(|item| item == kind))
 }
