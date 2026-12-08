@@ -681,6 +681,10 @@ impl WindowRenderer for VelloGpuWindowRenderer {
                 dy,
             );
         }
+        #[cfg(feature = "log_frame_times")]
+        if let Some(gpu_timer) = &mut state.gpu_timer {
+            gpu_timer.shifted(&mut encoder);
+        }
         let cleared: Option<Vec<_>> = damage.as_ref().map(|rects| {
             rects
                 .iter()

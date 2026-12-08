@@ -39,17 +39,17 @@ impl GpuTimer {
         let queries = device.create_query_set(&QuerySetDescriptor {
             label: Some("frame time"),
             ty: QueryType::Timestamp,
-            count: 2,
+            count: 3,
         });
         let resolved = device.create_buffer(&BufferDescriptor {
             label: Some("frame time resolve"),
-            size: 16,
+            size: 24,
             usage: BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let readback = device.create_buffer(&BufferDescriptor {
             label: Some("frame time readback"),
-            size: 16,
+            size: 24,
             usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -68,10 +68,15 @@ impl GpuTimer {
         if self.state.load(Ordering::Acquire) == MAPPED {
             if let Ok(data) = self.readback.slice(..).get_mapped_range() {
                 let bytes: &[u8] = &data;
-                let start = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
-                let end = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-                let ms = end.saturating_sub(start) as f64 * self.period_ns as f64 / 1e6;
-                println!("gpu: {ms:.1}ms");
+                let at = |i: usize| u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
+                let ms = |a: u64, b: u64| b.saturating_sub(a) as f64 * self.period_ns as f64 / 1e6;
+                let (start, moved, end) = (at(0), at(1), at(2));
+                println!(
+                    "gpu: {:.1}ms (shift {:.1}, draw {:.1})",
+                    ms(start, end),
+                    ms(start, moved),
+                    ms(moved, end)
+                );
             }
             self.readback.unmap();
             self.state.store(IDLE, Ordering::Release);
@@ -82,14 +87,22 @@ impl GpuTimer {
         }
     }
 
+    /// After a scroll's move of the kept frame (or where it would be), before the frame
+    /// is drawn.
+    pub(crate) fn shifted(&mut self, encoder: &mut CommandEncoder) {
+        if self.writing {
+            encoder.write_timestamp(&self.queries, 1);
+        }
+    }
+
     /// After the frame's commands.
     pub(crate) fn end(&mut self, encoder: &mut CommandEncoder) {
         if !self.writing {
             return;
         }
-        encoder.write_timestamp(&self.queries, 1);
-        encoder.resolve_query_set(&self.queries, 0..2, &self.resolved, 0);
-        encoder.copy_buffer_to_buffer(&self.resolved, 0, &self.readback, 0, 16);
+        encoder.write_timestamp(&self.queries, 2);
+        encoder.resolve_query_set(&self.queries, 0..3, &self.resolved, 0);
+        encoder.copy_buffer_to_buffer(&self.resolved, 0, &self.readback, 0, 24);
     }
 
     /// After the frame was submitted.
