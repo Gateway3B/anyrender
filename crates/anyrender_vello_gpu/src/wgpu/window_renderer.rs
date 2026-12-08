@@ -107,9 +107,9 @@ struct ActiveRenderState {
     /// A move of part of the kept frame to make before the next frame (see
     /// `WindowRenderer::shift_kept`): the region, and the move in whole pixels.
     pending_shift: Option<(kurbo::Rect, i32, i32)>,
-    /// Where a shift copies the region through: a texture cannot be copied onto an
-    /// overlapping part of itself.
-    shift_scratch: Option<wgpu::Texture>,
+    /// The other texture a kept frame is drawn into: a scroll's move copies the region
+    /// across once and the two swap (see `move_into_spare`).
+    spare: Option<Spare>,
     /// Small textures a kept frame's damage is drawn into before it is copied into the
     /// target (see `draw_patches`), reused from frame to frame.
     patches: Vec<wgpu::Texture>,
@@ -466,7 +466,7 @@ impl WindowRenderer for VelloGpuWindowRenderer {
                     render_surface,
                     frame_kept: false,
                     pending_shift: None,
-                    shift_scratch: None,
+                    spare: None,
                     patches: Vec::new(),
                     texture_bindings,
                 },
@@ -536,7 +536,7 @@ impl WindowRenderer for VelloGpuWindowRenderer {
                 active.render_surface.resize(width, height);
                 active.frame_kept = false;
                 active.pending_shift = None;
-                active.shift_scratch = None;
+                active.spare = None;
                 active.patches.clear();
                 active.depth_texture_view =
                     active.renderer.create_depth_texture_view(&RenderSize {
@@ -696,18 +696,27 @@ impl WindowRenderer for VelloGpuWindowRenderer {
             gpu_timer.begin(&mut encoder);
         }
         // A scroll's move of the kept frame, before this frame draws over it
+        let mut texture_view = texture_view;
         if let Some((rect, dx, dy)) = state.pending_shift.take()
             && kept
-        {
-            shift_texture(
+            && let Some(region) = move_into_spare(
                 render_surface.device(),
                 &mut encoder,
                 texture_view.texture(),
-                &mut state.shift_scratch,
+                &mut state.spare,
                 rect,
                 dx,
                 dy,
-            );
+            )
+            && let Some(spare) = &mut state.spare
+            && let Some(old) = render_surface.swap_intermediate_texture(spare.view.clone())
+        {
+            // The old target is the spare now; it differs from the new one in the region
+            spare.view = old;
+            spare.stale = Some(vec![region]);
+            texture_view = render_surface
+                .target_texture_view()
+                .expect("an intermediate texture is always there");
         }
         #[cfg(feature = "log_frame_times")]
         if let Some(gpu_timer) = &mut state.gpu_timer {
@@ -765,6 +774,9 @@ impl WindowRenderer for VelloGpuWindowRenderer {
         // The target is the kept texture: it now holds this frame, whether or not it
         // reaches the window.
         state.frame_kept = self.config.keep_frames && render_surface_has_target(render_surface);
+        if let Some(spare) = &mut state.spare {
+            spare.note_drawn(damage.as_deref().filter(|_| state.frame_kept));
+        }
         ImageManager::new(
             &mut state.resources,
             render_surface.device(),
@@ -804,17 +816,45 @@ impl WindowRenderer for VelloGpuWindowRenderer {
     }
 }
 
-/// Move what `target` shows inside `rect` by (`dx`, `dy`) pixels, within `rect`, through
-/// `scratch` (made, or made again, to match `target`).
-fn shift_texture(
+/// The other of two textures a kept frame is drawn into.
+struct Spare {
+    view: TextureView,
+    /// Where it differs from the target, in whole pixels (what the target was drawn with
+    /// since they last matched); `None` for everywhere.
+    stale: Option<Vec<kurbo::Rect>>,
+}
+
+impl Spare {
+    /// The target was drawn with `damage` (`None`: all of it), which the spare now lacks.
+    fn note_drawn(&mut self, damage: Option<&[kurbo::Rect]>) {
+        match (damage, &mut self.stale) {
+            (Some(rects), Some(stale)) => {
+                stale.extend(rects.iter().copied());
+                if stale.len() > 32 {
+                    let bounds = stale.iter().copied().reduce(|a, b| a.union(b));
+                    *stale = bounds.into_iter().collect();
+                }
+            }
+            _ => self.stale = None,
+        }
+    }
+}
+
+/// Make `spare` (made, or made again, to match `target`) what `target` shows with what it
+/// shows inside `rect` moved by (`dx`, `dy`) pixels, within `rect`, for it to take the
+/// target's place. Moving inside one texture would copy the region twice, through a
+/// scratch texture (a texture cannot be copied onto an overlapping part of itself); this
+/// copies it once, and from outside it only what the spare lacks. Returns the region moved,
+/// in whole pixels, or `None` if nothing stays inside it (nothing is copied).
+fn move_into_spare(
     device: &wgpu::Device,
     encoder: &mut wgpu::CommandEncoder,
     target: &wgpu::Texture,
-    scratch: &mut Option<wgpu::Texture>,
+    spare: &mut Option<Spare>,
     rect: kurbo::Rect,
     dx: i32,
     dy: i32,
-) {
+) -> Option<kurbo::Rect> {
     let (width, height) = (target.width() as i64, target.height() as i64);
     let x0 = (rect.x0.floor() as i64).clamp(0, width);
     let y0 = (rect.y0.floor() as i64).clamp(0, height);
@@ -825,47 +865,96 @@ fn shift_texture(
     let (sx0, sx1) = (x0.max(x0 - dx), x1.min(x1 - dx));
     let (sy0, sy1) = (y0.max(y0 - dy), y1.min(y1 - dy));
     if sx1 <= sx0 || sy1 <= sy0 {
-        return;
+        return None;
     }
-    let fits = scratch.as_ref().is_some_and(|scratch| {
-        scratch.width() == target.width()
-            && scratch.height() == target.height()
-            && scratch.format() == target.format()
+    let fits = spare.as_ref().is_some_and(|spare| {
+        let texture = spare.view.texture();
+        texture.size() == target.size()
+            && texture.format() == target.format()
+            && texture.usage() == target.usage()
     });
     if !fits {
-        *scratch = Some(device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Scroll shift"),
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Kept frame (spare)"),
             size: target.size(),
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: target.format(),
-            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            usage: target.usage(),
             view_formats: &[],
-        }));
+        });
+        *spare = Some(Spare {
+            view: texture.create_view(&TextureViewDescriptor::default()),
+            stale: None,
+        });
     }
-    let scratch = scratch.as_ref().expect("made above");
-    let extent = wgpu::Extent3d {
-        width: (sx1 - sx0) as u32,
-        height: (sy1 - sy0) as u32,
-        depth_or_array_layers: 1,
+    let spare = spare.as_mut().expect("made above");
+    let copy = |encoder: &mut wgpu::CommandEncoder, from: (i64, i64), to: (i64, i64), size| {
+        let at = |texture, (x, y): (i64, i64)| wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d {
+                x: x as u32,
+                y: y as u32,
+                z: 0,
+            },
+            aspect: wgpu::TextureAspect::All,
+        };
+        let (w, h): (i64, i64) = size;
+        encoder.copy_texture_to_texture(
+            at(target, from),
+            at(spare.view.texture(), to),
+            wgpu::Extent3d {
+                width: w as u32,
+                height: h as u32,
+                depth_or_array_layers: 1,
+            },
+        );
     };
-    let at = |texture, x: i64, y: i64| wgpu::TexelCopyTextureInfo {
-        texture,
-        mip_level: 0,
-        origin: wgpu::Origin3d {
-            x: x as u32,
-            y: y as u32,
-            z: 0,
-        },
-        aspect: wgpu::TextureAspect::All,
-    };
-    encoder.copy_texture_to_texture(at(target, sx0, sy0), at(scratch, sx0, sy0), extent);
-    encoder.copy_texture_to_texture(
-        at(scratch, sx0, sy0),
-        at(target, sx0 + dx, sy0 + dy),
-        extent,
+    // What the spare lacks outside the region (inside it, the move covers all but what it
+    // uncovers, which the frame draws)
+    let window = kurbo::Rect::new(0.0, 0.0, width as f64, height as f64);
+    let region = kurbo::Rect::new(x0 as f64, y0 as f64, x1 as f64, y1 as f64);
+    for stale in spare.stale.take().unwrap_or_else(|| vec![window]) {
+        let stale = stale.expand().intersect(window);
+        for part in subtract_rect(stale, region) {
+            copy(
+                encoder,
+                (part.x0 as i64, part.y0 as i64),
+                (part.x0 as i64, part.y0 as i64),
+                (part.width() as i64, part.height() as i64),
+            );
+        }
+    }
+    copy(
+        encoder,
+        (sx0, sy0),
+        (sx0 + dx, sy0 + dy),
+        (sx1 - sx0, sy1 - sy0),
     );
+    Some(region)
+}
+
+/// The parts of `a` outside `b`: up to four rectangles, none empty.
+fn subtract_rect(a: kurbo::Rect, b: kurbo::Rect) -> Vec<kurbo::Rect> {
+    let overlap = a.intersect(b);
+    if overlap.width() <= 0.0 || overlap.height() <= 0.0 {
+        return if a.width() > 0.0 && a.height() > 0.0 {
+            vec![a]
+        } else {
+            Vec::new()
+        };
+    }
+    [
+        kurbo::Rect::new(a.x0, a.y0, a.x1, overlap.y0),
+        kurbo::Rect::new(a.x0, overlap.y1, a.x1, a.y1),
+        kurbo::Rect::new(a.x0, overlap.y0, overlap.x0, overlap.y1),
+        kurbo::Rect::new(overlap.x1, overlap.y0, a.x1, overlap.y1),
+    ]
+    .into_iter()
+    .filter(|rect| rect.width() > 0.0 && rect.height() > 0.0)
+    .collect()
 }
 
 /// The patches to draw `damage` (whole pixels, inside a `width` by `height` target) in:
@@ -1048,4 +1137,192 @@ fn paint_skip_lists(kind: &str) -> bool {
         std::fs::read_to_string(format!("/data/data/{package}/files/paint-skip")).ok()
     });
     list.is_some_and(|list| list.split_whitespace().any(|item| item == kind))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::{Spare, move_into_spare};
+    use kurbo::Rect;
+    use wgpu::TextureViewDescriptor;
+    use wgpu_context::DeviceHandle;
+
+    const W: u32 = 64;
+    const H: u32 = 48;
+
+    fn read(handle: &DeviceHandle, texture: &wgpu::Texture) -> Vec<u8> {
+        let buffer = handle.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (W * H * 4) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = handle.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(W * 4),
+                    rows_per_image: None,
+                },
+            },
+            texture.size(),
+        );
+        handle.queue.submit([encoder.finish()]);
+        buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        handle
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        buffer.slice(..).get_mapped_range().unwrap().to_vec()
+    }
+
+    /// Draw `rect` with pixels made from `seed`, into the texture and the model.
+    fn draw(
+        handle: &DeviceHandle,
+        texture: &wgpu::Texture,
+        model: &mut [u8],
+        rect: Rect,
+        seed: u32,
+    ) {
+        let (x0, y0, x1, y1) = (
+            rect.x0 as u32,
+            rect.y0 as u32,
+            rect.x1 as u32,
+            rect.y1 as u32,
+        );
+        let mut pixels = Vec::new();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let value = (x * 7 + y * 13 + seed * 31) as u8;
+                let pixel = [value, value.wrapping_mul(3), seed as u8, 255];
+                let i = ((y * W + x) * 4) as usize;
+                model[i..i + 4].copy_from_slice(&pixel);
+                pixels.extend_from_slice(&pixel);
+            }
+        }
+        handle.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: x0, y: y0, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            &pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some((x1 - x0) * 4),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: x1 - x0,
+                height: y1 - y0,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
+    /// Frames of scrolls (moves into the spare and swaps, as `render_damaged` makes them)
+    /// with other damage between, against a model of the pixels moved on the CPU.
+    #[test]
+    fn moves_through_the_spare_keep_the_frame() {
+        let instance = wgpu::Instance::default();
+        let Ok(handle) = pollster::block_on(DeviceHandle::new_from_compatible_surface(
+            instance, None, None, None,
+        )) else {
+            eprintln!("Skipping GPU spare test: no adapter/device available");
+            return;
+        };
+        let texture = handle.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: W,
+                height: H,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let mut target = texture.create_view(&TextureViewDescriptor::default());
+        let mut spare: Option<Spare> = None;
+        let mut model = vec![0u8; (W * H * 4) as usize];
+        draw(
+            &handle,
+            target.texture(),
+            &mut model,
+            Rect::new(0.0, 0.0, 64.0, 48.0),
+            1,
+        );
+        let port = Rect::new(8.0, 6.0, 56.0, 40.0);
+        // (dy, other damage outside the port)
+        let frames: [(i32, Option<Rect>); 7] = [
+            (-5, None),
+            (-3, Some(Rect::new(0.0, 0.0, 64.0, 4.0))),
+            (4, None),
+            (0, Some(Rect::new(58.0, 10.0, 62.0, 30.0))),
+            (-7, Some(Rect::new(2.0, 42.0, 20.0, 46.0))),
+            (2, None),
+            (-1, None),
+        ];
+        for (frame, (dy, other)) in frames.into_iter().enumerate() {
+            let seed = frame as u32 + 2;
+            let mut damage = Vec::new();
+            if dy != 0 {
+                let mut encoder = handle.device.create_command_encoder(&Default::default());
+                let region = move_into_spare(
+                    &handle.device,
+                    &mut encoder,
+                    target.texture(),
+                    &mut spare,
+                    port,
+                    0,
+                    dy,
+                )
+                .unwrap();
+                handle.queue.submit([encoder.finish()]);
+                let spare = spare.as_mut().unwrap();
+                std::mem::swap(&mut target, &mut spare.view);
+                spare.stale = Some(vec![region]);
+                // The model moves the port's pixels
+                let old = model.clone();
+                for y in port.y0 as i32..port.y1 as i32 {
+                    let from = y - dy;
+                    if from < port.y0 as i32 || from >= port.y1 as i32 {
+                        continue;
+                    }
+                    for x in port.x0 as u32..port.x1 as u32 {
+                        let to = ((y as u32 * W + x) * 4) as usize;
+                        let src = ((from as u32 * W + x) * 4) as usize;
+                        model[to..to + 4].copy_from_slice(&old[src..src + 4]);
+                    }
+                }
+                // What the move uncovered, drawn by the frame
+                damage.push(if dy < 0 {
+                    Rect::new(port.x0, port.y1 + dy as f64, port.x1, port.y1)
+                } else {
+                    Rect::new(port.x0, port.y0, port.x1, port.y0 + dy as f64)
+                });
+            }
+            damage.extend(other);
+            for rect in &damage {
+                draw(&handle, target.texture(), &mut model, *rect, seed);
+            }
+            if let Some(spare) = &mut spare {
+                spare.note_drawn(Some(&damage));
+            }
+            let pixels = read(&handle, target.texture());
+            let wrong = (0..(W * H) as usize)
+                .filter(|i| pixels[i * 4..i * 4 + 4] != model[i * 4..i * 4 + 4])
+                .count();
+            assert_eq!(wrong, 0, "frame {frame}: {wrong} pixels differ");
+        }
+    }
 }

@@ -310,6 +310,15 @@ impl<'s> SurfaceRenderer<'s> {
             .ok_or(GetCurrentSurfaceTextureErr)
     }
 
+    /// Put `view` in the intermediate texture's place, returning the one it replaces: for a
+    /// renderer that keeps two textures and draws into either. `view` must match the
+    /// intermediate texture's size, format and usage. `None` (and `view` dropped) without an
+    /// intermediate texture.
+    pub fn swap_intermediate_texture(&mut self, view: TextureView) -> Option<TextureView> {
+        let intermediate = self.intermediate_texture.as_mut()?;
+        Some(std::mem::replace(&mut intermediate.texture_view, view))
+    }
+
     /// Get a target texture view to render to.
     ///
     /// If there is an intermediate texture, this is a view of that intermediate texture, otherwise
