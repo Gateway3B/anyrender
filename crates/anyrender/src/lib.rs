@@ -204,6 +204,17 @@ pub trait WindowRenderer: RenderContext {
         let _ = damage;
         self.render(|painter| draw_fn(painter, None));
     }
+
+    /// Before the next [`render_damaged`](Self::render_damaged), move what the kept frame
+    /// shows inside `rect` (physical pixels of the window) by `dx` and `dy` whole pixels,
+    /// within `rect`: a scroll, whose content would otherwise be painted again whole. What
+    /// the move uncovers keeps the old pixels; the caller damages it. Returns whether it
+    /// will happen: without a kept frame there is nothing to move, and the caller must
+    /// damage `rect` instead. The default keeps nothing.
+    fn shift_kept(&mut self, rect: kurbo::Rect, dx: i32, dy: i32) -> bool {
+        let _ = (rect, dx, dy);
+        false
+    }
 }
 
 /// Abstraction for rendering a scene to an image buffer.

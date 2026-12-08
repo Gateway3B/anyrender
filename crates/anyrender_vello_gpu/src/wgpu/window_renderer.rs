@@ -104,6 +104,12 @@ struct ActiveRenderState {
     /// Whether the target texture holds the last frame drawn, so that the next can draw
     /// only what changed (with `keep_frames`).
     frame_kept: bool,
+    /// A move of part of the kept frame to make before the next frame (see
+    /// `WindowRenderer::shift_kept`): the region, and the move in whole pixels.
+    pending_shift: Option<(kurbo::Rect, i32, i32)>,
+    /// Where a shift copies the region through: a texture cannot be copied onto an
+    /// overlapping part of itself.
+    shift_scratch: Option<wgpu::Texture>,
     #[cfg(feature = "log_frame_times")]
     gpu_timer: Option<super::gpu_timer::GpuTimer>,
 }
@@ -376,7 +382,11 @@ impl WindowRenderer for VelloGpuWindowRenderer {
                     use wgpu::TextureUsages;
                     use wgpu_context::{AlphaConversion, TextureConfiguration};
                     TextureConfiguration {
-                        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                        // Copies move part of a kept frame for a scroll (`shift_kept`)
+                        usage: TextureUsages::RENDER_ATTACHMENT
+                            | TextureUsages::TEXTURE_BINDING
+                            | TextureUsages::COPY_SRC
+                            | TextureUsages::COPY_DST,
                         format: DEFAULT_TEXTURE_FORMAT,
                         alpha_conversion: unpremultiply.then_some(AlphaConversion::Unpremultiply),
                     }
@@ -452,6 +462,8 @@ impl WindowRenderer for VelloGpuWindowRenderer {
                     depth_texture_view,
                     render_surface,
                     frame_kept: false,
+                    pending_shift: None,
+                    shift_scratch: None,
                     texture_bindings,
                 },
             });
@@ -519,6 +531,8 @@ impl WindowRenderer for VelloGpuWindowRenderer {
             if let RenderState::Active(active) = &mut self.render_state {
                 active.render_surface.resize(width, height);
                 active.frame_kept = false;
+                active.pending_shift = None;
+                active.shift_scratch = None;
                 active.depth_texture_view =
                     active.renderer.create_depth_texture_view(&RenderSize {
                         width: width as u16,
@@ -530,6 +544,21 @@ impl WindowRenderer for VelloGpuWindowRenderer {
 
     fn render<F: FnOnce(&mut Self::ScenePainter<'_>)>(&mut self, draw_fn: F) {
         self.render_damaged(None, |painter, _| draw_fn(painter));
+    }
+
+    fn shift_kept(&mut self, rect: kurbo::Rect, dx: i32, dy: i32) -> bool {
+        let RenderState::Active(state) = &mut self.render_state else {
+            return false;
+        };
+        if !(self.config.keep_frames
+            && state.frame_kept
+            && state.render_surface.has_intermediate_texture())
+            || state.pending_shift.is_some()
+        {
+            return false;
+        }
+        state.pending_shift = Some((rect, dx, dy));
+        true
     }
 
     fn render_damaged<F: FnOnce(&mut Self::ScenePainter<'_>, Option<&[kurbo::Rect]>)>(
@@ -638,6 +667,20 @@ impl WindowRenderer for VelloGpuWindowRenderer {
         if let Some(gpu_timer) = &mut state.gpu_timer {
             gpu_timer.begin(&mut encoder);
         }
+        // A scroll's move of the kept frame, before this frame draws over it
+        if let Some((rect, dx, dy)) = state.pending_shift.take()
+            && kept
+        {
+            shift_texture(
+                render_surface.device(),
+                &mut encoder,
+                texture_view.texture(),
+                &mut state.shift_scratch,
+                rect,
+                dx,
+                dy,
+            );
+        }
         let cleared: Option<Vec<_>> = damage.as_ref().map(|rects| {
             rects
                 .iter()
@@ -713,4 +756,68 @@ impl WindowRenderer for VelloGpuWindowRenderer {
         // Empty the Vello scene (memory optimisation)
         self.scene.reset();
     }
+}
+
+/// Move what `target` shows inside `rect` by (`dx`, `dy`) pixels, within `rect`, through
+/// `scratch` (made, or made again, to match `target`).
+fn shift_texture(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::Texture,
+    scratch: &mut Option<wgpu::Texture>,
+    rect: kurbo::Rect,
+    dx: i32,
+    dy: i32,
+) {
+    let (width, height) = (target.width() as i64, target.height() as i64);
+    let x0 = (rect.x0.floor() as i64).clamp(0, width);
+    let y0 = (rect.y0.floor() as i64).clamp(0, height);
+    let x1 = (rect.x1.ceil() as i64).clamp(0, width);
+    let y1 = (rect.y1.ceil() as i64).clamp(0, height);
+    let (dx, dy) = (dx as i64, dy as i64);
+    // The part of the region that stays inside it once moved
+    let (sx0, sx1) = (x0.max(x0 - dx), x1.min(x1 - dx));
+    let (sy0, sy1) = (y0.max(y0 - dy), y1.min(y1 - dy));
+    if sx1 <= sx0 || sy1 <= sy0 {
+        return;
+    }
+    let fits = scratch.as_ref().is_some_and(|scratch| {
+        scratch.width() == target.width()
+            && scratch.height() == target.height()
+            && scratch.format() == target.format()
+    });
+    if !fits {
+        *scratch = Some(device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Scroll shift"),
+            size: target.size(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: target.format(),
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        }));
+    }
+    let scratch = scratch.as_ref().expect("made above");
+    let extent = wgpu::Extent3d {
+        width: (sx1 - sx0) as u32,
+        height: (sy1 - sy0) as u32,
+        depth_or_array_layers: 1,
+    };
+    let at = |texture, x: i64, y: i64| wgpu::TexelCopyTextureInfo {
+        texture,
+        mip_level: 0,
+        origin: wgpu::Origin3d {
+            x: x as u32,
+            y: y as u32,
+            z: 0,
+        },
+        aspect: wgpu::TextureAspect::All,
+    };
+    encoder.copy_texture_to_texture(at(target, sx0, sy0), at(scratch, sx0, sy0), extent);
+    encoder.copy_texture_to_texture(
+        at(scratch, sx0, sy0),
+        at(target, sx0 + dx, sy0 + dy),
+        extent,
+    );
 }
