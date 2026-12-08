@@ -898,6 +898,176 @@ mod tests {
 
     const SIZE: u32 = 64;
 
+    /// How long the GPU takes to hand back a frame at a Galaxy Tab A's size (1200x1920) that
+    /// paints a button's worth, each frame waited for (as a tap's single frame is), and with
+    /// `BENCH_BATCH=n` n frames queued before one wait (the GPU's throughput). Each variant
+    /// clears the whole target (a full redraw) or only the painted rectangle (a kept frame);
+    /// `BENCH_CLEAR_ONLY` times one plain render pass that clears the target instead of a
+    /// vello frame, and `BENCH_SIZE=WxH` changes the size.
+    ///
+    /// On the Tab A's Mali-G71 (2026-12-08) a frame waited for alone came back in 13 to 15 ms
+    /// whatever it drew, a plain clear pass too, at full size or a quarter of it, rested or
+    /// not, even right after 200 ms of frames; ten queued together took 3 to 4 ms a frame (a
+    /// clear 2). The GPU's own work is small: an isolated job pays about 10 ms that queued work
+    /// does not, as when the driver powers the shader cores down between jobs.
+    ///
+    /// Ignored: run it on the device with `--ignored --nocapture bench_frame`.
+    #[test]
+    #[ignore]
+    fn bench_frame_after_a_rest() {
+        use std::time::{Duration, Instant};
+        let env = |name: &str| std::env::var(name).ok();
+        let (width, height) = env("BENCH_SIZE")
+            .and_then(|size| {
+                let (w, h) = size.split_once('x')?;
+                Some((w.parse().ok()?, h.parse().ok()?))
+            })
+            .unwrap_or((1200_u16, 1920_u16));
+        let clear_only = env("BENCH_CLEAR_ONLY").is_some();
+        let batch: usize = env("BENCH_BATCH").and_then(|n| n.parse().ok()).unwrap_or(1);
+        let instance = wgpu::Instance::default();
+        let Ok(handle) = pollster::block_on(DeviceHandle::new_from_compatible_surface(
+            instance, None, None, None,
+        )) else {
+            eprintln!("no adapter/device available");
+            return;
+        };
+        println!("adapter: {:?}", handle.adapter.get_info().name);
+        let format = TextureFormat::Rgba8Unorm;
+        let (mut renderer, mut resources) = vello_gpu::Renderer::new(
+            &handle.device,
+            &handle.queue,
+            &vello_gpu::RenderTargetConfig {
+                format,
+                width,
+                height,
+            },
+        );
+        let mut cache = ImageCache::default();
+        let mut textures = ExternalTextures::default();
+        let target = BufferRenderer::new(
+            BufferRendererConfig {
+                width: u32::from(width),
+                height: u32::from(height),
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            },
+            handle.clone(),
+            0,
+        );
+        let depth = renderer.create_depth_texture_view(&vello_gpu::RenderSize { width, height });
+        let button = Rect::new(100.0, 100.0, 500.0, 200.0);
+        let cleared = [vello_common::geometry::RectU16::new(100, 100, 500, 200)];
+        let wait = || {
+            handle
+                .device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+        };
+
+        // Encodes and submits a frame, returning when it was submitted.
+        let mut submit = |whole: bool| -> Instant {
+            let mut encoder = handle.device.create_command_encoder(&Default::default());
+            if clear_only {
+                let view = target.target_texture_view();
+                drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("clear only"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                }));
+            } else {
+                let mut scene = vello_gpu::Scene::new(width, height);
+                let mut painter = VelloGpuScenePainter::new(
+                    &mut scene,
+                    ImageManager::new(
+                        &mut resources,
+                        &handle.device,
+                        &handle.queue,
+                        &mut cache,
+                        &mut textures,
+                    ),
+                    &handle,
+                );
+                painter.fill(
+                    Fill::NonZero,
+                    Affine::IDENTITY,
+                    Color::from_rgba8(30, 90, 200, 255),
+                    None,
+                    &button,
+                    AntiAliasing::Enabled,
+                );
+                drop(painter);
+                let mut options = vello_gpu::RenderOptions::default();
+                if !whole {
+                    options.target_init =
+                        vello_gpu::TargetInit::Clear(vello_gpu::ClearSettings::Rects {
+                            color: peniko::color::AlphaColor::TRANSPARENT,
+                            rects: &cleared,
+                        });
+                }
+                renderer
+                    .render(
+                        &scene,
+                        &mut resources,
+                        &mut encoder,
+                        vello_gpu::RenderTarget {
+                            view: &target.target_texture_view(),
+                            depth_view: Some(&depth),
+                        },
+                        textures.bindings(),
+                        options,
+                    )
+                    .unwrap();
+            }
+            let submitted = Instant::now();
+            handle.queue.submit([encoder.finish()]);
+            submitted
+        };
+
+        let median = |mut times: Vec<f64>| {
+            times.sort_by(f64::total_cmp);
+            times[times.len() / 2]
+        };
+        for _ in 0..10 {
+            submit(true);
+            wait();
+        }
+        for whole in [true, false] {
+            for rest in [0, 500] {
+                let times = (0..20)
+                    .map(|_| {
+                        std::thread::sleep(Duration::from_millis(rest));
+                        let first = submit(whole);
+                        for _ in 1..batch {
+                            submit(whole);
+                        }
+                        wait();
+                        first.elapsed().as_secs_f64() * 1000.0 / batch as f64
+                    })
+                    .collect();
+                println!(
+                    "{}, {rest} ms rest: submit to done, median {:.2} ms a frame",
+                    if whole {
+                        "whole target cleared"
+                    } else {
+                        "only the button cleared"
+                    },
+                    median(times)
+                );
+            }
+        }
+    }
+
     /// A shape drawn through `render_to_resource` matches the same shape drawn directly,
     /// half-transparent edges and all (the texture is premultiplied, as the frame is).
     #[test]
