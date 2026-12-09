@@ -219,20 +219,38 @@ impl<'a> ImageManager<'a> {
             return Some(cached);
         };
 
-        // Convert ImageData to Pixmap
-        let ImageSource::Pixmap(pixmap) = ImageSource::from_peniko_image_data(image) else {
-            unreachable!(); // ImageSource::from_peniko_image_data always returns a Pixmap
+        // Premultiplied RGBA is already what the texture holds: upload it as it
+        // is. Anything else goes through a Pixmap, which converts it pixel by
+        // pixel (a video's every frame spent 9 ms of a Galaxy Tab A's main
+        // thread there).
+        let pixmap;
+        let (bytes, may_have_transparency) = if image.format == peniko::ImageFormat::Rgba8
+            && image.alpha_type == peniko::ImageAlphaType::AlphaPremultiplied
+            && image.data.data().len() == (image.width * image.height * 4) as usize
+        {
+            let bytes = image.data.data();
+            // A fold without an early exit, so the scan vectorises (an opaque
+            // picture, the usual case, is read whole either way)
+            let alpha = bytes.as_chunks::<4>().0.iter();
+            let transparent = alpha.fold(255u8, |all, pixel| all & pixel[3]) != 255;
+            (bytes, transparent)
+        } else {
+            let ImageSource::Pixmap(converted) = ImageSource::from_peniko_image_data(image) else {
+                unreachable!(); // ImageSource::from_peniko_image_data always returns a Pixmap
+            };
+            pixmap = converted;
+            (pixmap.data_as_u8_slice(), pixmap.may_have_transparency())
         };
-        let may_have_transparency = pixmap.may_have_transparency();
+        let size = Extent3d {
+            width: image.width,
+            height: image.height,
+            depth_or_array_layers: 1,
+        };
 
-        // Upload the pixmap to its own texture.
+        // Upload the pixels to their own texture.
         let texture = self.device.create_texture(&TextureDescriptor {
             label: Some("AnyRender uploaded image"),
-            size: Extent3d {
-                width: u32::from(pixmap.width()),
-                height: u32::from(pixmap.height()),
-                depth_or_array_layers: 1,
-            },
+            size,
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
@@ -247,17 +265,13 @@ impl<'a> ImageManager<'a> {
                 origin: Origin3d::ZERO,
                 aspect: TextureAspect::All,
             },
-            pixmap.data_as_u8_slice(),
+            bytes,
             TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(4 * u32::from(pixmap.width())),
-                rows_per_image: Some(u32::from(pixmap.height())),
+                bytes_per_row: Some(4 * image.width),
+                rows_per_image: Some(image.height),
             },
-            Extent3d {
-                width: u32::from(pixmap.width()),
-                height: u32::from(pixmap.height()),
-                depth_or_array_layers: 1,
-            },
+            size,
         );
 
         // Bind the texture and remember the TextureId in the cache.
@@ -1202,7 +1216,12 @@ mod tests {
             .map(|(a, b)| a.abs_diff(*b))
             .max()
             .unwrap();
-        let tinted = frames[1].chunks_exact(4).filter(|p| p[1] < 200).count();
+        let tinted = frames[1]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[1] < 200)
+            .count();
         assert!(
             tinted > 300,
             "the texture drew nothing ({tinted} tinted pixels)"
@@ -1211,5 +1230,129 @@ mod tests {
             worst <= 3,
             "the texture differs from the scene by up to {worst}"
         );
+    }
+    /// An image given premultiplied (uploaded as it is) draws the same pixels
+    /// as the same image given with straight alpha (converted on upload).
+    #[test]
+    fn a_premultiplied_image_draws_as_its_straight_alpha_twin() {
+        let instance = wgpu::Instance::default();
+        let Ok(handle) = pollster::block_on(DeviceHandle::new_from_compatible_surface(
+            instance, None, None, None,
+        )) else {
+            eprintln!("Skipping GPU image test: no adapter/device available");
+            return;
+        };
+        let format = TextureFormat::Rgba8Unorm;
+        let (mut renderer, mut resources) = vello_gpu::Renderer::new(
+            &handle.device,
+            &handle.queue,
+            &vello_gpu::RenderTargetConfig {
+                format,
+                width: SIZE as u16,
+                height: SIZE as u16,
+            },
+        );
+        let mut cache = ImageCache::default();
+        let mut textures = ExternalTextures::default();
+        // Opaque colours, and one half-transparent pixel in each row
+        let straight: Vec<u8> = (0..8 * 8)
+            .flat_map(|i: u32| {
+                let alpha = if i % 8 == 3 { 128 } else { 255 };
+                [(i * 30 % 256) as u8, (i * 7 % 256) as u8, 200, alpha]
+            })
+            .collect();
+        let premultiplied: Vec<u8> = straight
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| {
+                let m = |c: u8| ((u16::from(c) * u16::from(p[3])) / 255) as u8;
+                [m(p[0]), m(p[1]), m(p[2]), p[3]]
+            })
+            .collect();
+
+        let mut frames = Vec::new();
+        for (pixels, alpha_type) in [
+            (straight, peniko::ImageAlphaType::Alpha),
+            (premultiplied, peniko::ImageAlphaType::AlphaPremultiplied),
+        ] {
+            let target = BufferRenderer::new(
+                BufferRendererConfig {
+                    width: SIZE,
+                    height: SIZE,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                },
+                handle.clone(),
+                0,
+            );
+            let mut scene = vello_gpu::Scene::new(SIZE as u16, SIZE as u16);
+            let mut painter = VelloGpuScenePainter::new(
+                &mut scene,
+                ImageManager::new(
+                    &mut resources,
+                    &handle.device,
+                    &handle.queue,
+                    &mut cache,
+                    &mut textures,
+                ),
+                &handle,
+            );
+            painter.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::WHITE,
+                None,
+                &Rect::new(0.0, 0.0, f64::from(SIZE), f64::from(SIZE)),
+                AntiAliasing::Enabled,
+            );
+            let image = ImageBrush {
+                image: ImageData {
+                    data: peniko::Blob::new(std::sync::Arc::new(pixels)),
+                    format: peniko::ImageFormat::Rgba8,
+                    alpha_type,
+                    width: 8,
+                    height: 8,
+                },
+                sampler: Default::default(),
+            };
+            painter.draw_image(image.as_ref(), Affine::scale(4.0));
+            drop(painter);
+            let mut encoder = handle.device.create_command_encoder(&Default::default());
+            let depth = renderer.create_depth_texture_view(&vello_gpu::RenderSize {
+                width: SIZE as u16,
+                height: SIZE as u16,
+            });
+            renderer
+                .render(
+                    &scene,
+                    &mut resources,
+                    &mut encoder,
+                    vello_gpu::RenderTarget {
+                        view: &target.target_texture_view(),
+                        depth_view: Some(&depth),
+                    },
+                    textures.bindings(),
+                    vello_gpu::RenderOptions::default(),
+                )
+                .unwrap();
+            handle.queue.submit([encoder.finish()]);
+            let mut out = vec![0; (SIZE * SIZE * 4) as usize];
+            target.copy_texture_to_buffer(&mut out);
+            frames.push(out);
+        }
+        let worst = frames[0]
+            .iter()
+            .zip(&frames[1])
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap();
+        let drawn = frames[1]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0] < 250 || p[1] < 250)
+            .count();
+        assert!(drawn > 500, "the image drew nothing ({drawn} pixels)");
+        assert!(worst <= 2, "the two uploads differ by up to {worst}");
     }
 }
