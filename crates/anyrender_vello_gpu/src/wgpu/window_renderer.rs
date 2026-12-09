@@ -314,6 +314,15 @@ impl WindowRenderer for VelloGpuWindowRenderer {
             }
         };
         let desired_maximum_frame_latency = self.config.desired_maximum_frame_latency;
+        // Measuring: `latency-1` or `latency-3` in the paint-skip list overrides it
+        #[cfg(feature = "log_frame_times")]
+        let desired_maximum_frame_latency = if paint_skip_lists("latency-1") {
+            1
+        } else if paint_skip_lists("latency-3") {
+            3
+        } else {
+            desired_maximum_frame_latency
+        };
         let keep_frames = self.config.keep_frames;
         let pipeline_cache_dir = self.config.pipeline_cache_dir.clone();
         let existing_device_handle = self
@@ -620,15 +629,23 @@ impl WindowRenderer for VelloGpuWindowRenderer {
         // place: a render pass over the whole target loads and stores all of it (on a tiled
         // GPU, the whole screen's memory), however little it draws. The copies keep the
         // scene to the damage; drawn into the target instead, it is clipped to it.
-        // Measuring: `no-patch` in the paint-skip list draws into the target.
+        // Measuring: `no-patch` in the paint-skip list draws into the target, and
+        // `patch-half` takes patches up to half the window (the rule before 2026-12-08).
         #[cfg(feature = "log_frame_times")]
-        let patches_on = !paint_skip_lists("no-patch");
+        let (patches_on, most) = (
+            !paint_skip_lists("no-patch"),
+            if paint_skip_lists("patch-half") {
+                0.5
+            } else {
+                MOST_OF_WINDOW
+            },
+        );
         #[cfg(not(feature = "log_frame_times"))]
-        let patches_on = true;
+        let (patches_on, most) = (true, MOST_OF_WINDOW);
         let patches = damage
             .as_deref()
             .filter(|_| patches_on)
-            .and_then(|rects| plan_patches(rects, width, height));
+            .and_then(|rects| plan_patches(rects, width, height, most));
         let clipped = match (&damage, &patches) {
             (Some(rects), None) => {
                 clip_to_damage(&mut scene_painter, rects);
@@ -796,8 +813,23 @@ impl WindowRenderer for VelloGpuWindowRenderer {
         if let Some(gpu_timer) = &mut state.gpu_timer {
             gpu_timer.end(&mut encoder);
         }
+        // Measuring: `probe` in the paint-skip list reads back three columns of each
+        // frame and prints any long dark run in them (a band of black)
+        #[cfg(feature = "log_frame_times")]
+        let probe = paint_skip_lists("probe").then(|| {
+            probe_columns(
+                render_surface.device(),
+                &mut encoder,
+                texture_view.texture(),
+                |frame, x, runs| println!("probe frame {frame}: column {x} dark rows {runs:?}"),
+            )
+        });
         timer.record_time("draw");
         render_surface.queue().submit([encoder.finish()]);
+        #[cfg(feature = "log_frame_times")]
+        if let Some(probe) = probe {
+            probe();
+        }
         #[cfg(feature = "log_frame_times")]
         if let Some(gpu_timer) = &mut state.gpu_timer {
             gpu_timer.submitted();
@@ -984,12 +1016,20 @@ fn subtract_rect(a: kurbo::Rect, b: kurbo::Rect) -> Vec<kurbo::Rect> {
 /// it drew, while a patch costs about its share of a whole-screen draw plus its copy: a
 /// 1200x679 video (36% of the window) took 15 ms through a patch, and frames came late.
 /// The two meet near a fifth of the window.
-fn plan_patches(damage: &[kurbo::Rect], width: u32, height: u32) -> Option<Vec<DamageGroup>> {
-    const MOST_OF_WINDOW: f64 = 0.2;
+fn plan_patches(
+    damage: &[kurbo::Rect],
+    width: u32,
+    height: u32,
+    most: f64,
+) -> Option<Vec<DamageGroup>> {
     let groups = group_damage(damage);
     let area: f64 = groups.iter().map(|(bounds, _)| bounds.area()).sum();
-    (area <= width as f64 * height as f64 * MOST_OF_WINDOW).then_some(groups)
+    (area <= width as f64 * height as f64 * most).then_some(groups)
 }
+
+/// The share of the window above which damage is drawn into the target (see
+/// `plan_patches`)
+const MOST_OF_WINDOW: f64 = 0.2;
 
 /// Keep what `painter` draws next to `damage`, until the layer is popped.
 fn clip_to_damage(painter: &mut impl PaintScene, damage: &[kurbo::Rect]) {
@@ -1167,6 +1207,103 @@ fn group_damage(damage: &[kurbo::Rect]) -> Vec<DamageGroup> {
 
 /// Whether the paint-skip list (`BLITZ_PAINT_SKIP`, or on Android `files/paint-skip` in the
 /// app's data, as Blitz's paint timing reads it) names `kind`: a measuring switch.
+/// Copy three one-pixel columns of `target` (the sidebar's edge, the middle and the
+/// right edge) into buffers, and return what maps them once the frame is submitted and
+/// prints the dark runs in them.
+#[cfg(feature = "log_frame_times")]
+fn probe_columns<R>(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::Texture,
+    report: R,
+) -> impl FnOnce() + use<R>
+where
+    R: Fn(u64, u32, Vec<(usize, usize)>) + Clone + Send + 'static,
+{
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static FRAME: AtomicU64 = AtomicU64::new(0);
+    let frame = FRAME.fetch_add(1, Ordering::Relaxed);
+    let (width, height) = (target.width(), target.height());
+    let columns: Vec<u32> = [width / 4, width * 5 / 8, width - 8]
+        .into_iter()
+        .filter(|&x| x < width)
+        .collect();
+    let buffers: Vec<(u32, wgpu::Buffer)> = columns
+        .into_iter()
+        .map(|x| {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Frame probe"),
+                size: 256 * u64::from(height),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x, y: 0, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(height),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            (x, buffer)
+        })
+        .collect();
+    move || {
+        for (x, buffer) in buffers {
+            let mapped = buffer.clone();
+            let report = report.clone();
+            buffer
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    if result.is_err() {
+                        return;
+                    }
+                    let Ok(data) = mapped.slice(..).get_mapped_range() else {
+                        return;
+                    };
+                    let mut runs = Vec::new();
+                    let mut start = None;
+                    for y in 0..=height as usize {
+                        let dark = y < height as usize && {
+                            let p = &data[y * 256..y * 256 + 4];
+                            p[3] < 128
+                                || (u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2])) < 120
+                        };
+                        match (dark, start) {
+                            (true, None) => start = Some(y),
+                            (false, Some(from)) => {
+                                if y - from >= 48 {
+                                    runs.push((from, y));
+                                }
+                                start = None;
+                            }
+                            _ => {}
+                        }
+                    }
+                    drop(data);
+                    mapped.unmap();
+                    // Now and then an empty report, to show the probe runs
+                    if !runs.is_empty() || frame.is_multiple_of(120) {
+                        report(frame, x, runs);
+                    }
+                });
+        }
+    }
+}
+
 #[cfg(feature = "log_frame_times")]
 fn paint_skip_lists(kind: &str) -> bool {
     let list = std::env::var("BLITZ_PAINT_SKIP").ok().or_else(|| {
@@ -1375,5 +1512,84 @@ mod tests {
         assert_eq!(patch_side(1200), 1280);
         // A strip a pixel taller or shorter keeps its texture
         assert_eq!(patch_side(1190), patch_side(1201));
+    }
+
+    /// The frame probe finds a band of black across a white frame, in each column.
+    #[cfg(feature = "log_frame_times")]
+    #[test]
+    fn the_probe_finds_a_black_band() {
+        use std::sync::{Arc, Mutex};
+        let instance = wgpu::Instance::default();
+        let Ok(handle) = pollster::block_on(DeviceHandle::new_from_compatible_surface(
+            instance, None, None, None,
+        )) else {
+            eprintln!("Skipping GPU probe test: no adapter/device available");
+            return;
+        };
+        let texture = handle.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 400,
+                height: 300,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        // White, with black rows 100..180
+        let pixels: Vec<u8> = (0..300u32)
+            .flat_map(|y| {
+                let value = if (100..180).contains(&y) { 0 } else { 255 };
+                std::iter::repeat_n([value, value, value, 255], 400).flatten()
+            })
+            .collect();
+        handle.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(1600),
+                rows_per_image: Some(300),
+            },
+            texture.size(),
+        );
+        let found = Arc::new(Mutex::new(Vec::new()));
+        let sink = found.clone();
+        let mut encoder = handle.device.create_command_encoder(&Default::default());
+        let probe =
+            super::probe_columns(&handle.device, &mut encoder, &texture, move |_, x, runs| {
+                sink.lock().unwrap().push((x, runs));
+            });
+        handle.queue.submit([encoder.finish()]);
+        probe();
+        handle
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        let mut found: Vec<_> = found
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, runs)| !runs.is_empty())
+            .cloned()
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            vec![
+                (100, vec![(100, 180)]),
+                (250, vec![(100, 180)]),
+                (392, vec![(100, 180)])
+            ]
+        );
     }
 }
