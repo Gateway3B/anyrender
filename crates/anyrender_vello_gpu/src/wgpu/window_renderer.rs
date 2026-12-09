@@ -979,10 +979,16 @@ fn subtract_rect(a: kurbo::Rect, b: kurbo::Rect) -> Vec<kurbo::Rect> {
 /// The patches to draw `damage` (whole pixels, inside a `width` by `height` target) in:
 /// rectangles near each other share one (see `group_damage`). `None` when they would cover
 /// so much of the target that drawing into it costs no more.
+///
+/// On a Galaxy Tab A (Mali-G71) a pass into the whole target cost 8.3 ms however little
+/// it drew, while a patch costs about its share of a whole-screen draw plus its copy: a
+/// 1200x679 video (36% of the window) took 15 ms through a patch, and frames came late.
+/// The two meet near a fifth of the window.
 fn plan_patches(damage: &[kurbo::Rect], width: u32, height: u32) -> Option<Vec<DamageGroup>> {
+    const MOST_OF_WINDOW: f64 = 0.2;
     let groups = group_damage(damage);
     let area: f64 = groups.iter().map(|(bounds, _)| bounds.area()).sum();
-    (area <= width as f64 * height as f64 * 0.5).then_some(groups)
+    (area <= width as f64 * height as f64 * MOST_OF_WINDOW).then_some(groups)
 }
 
 /// Keep what `painter` draws next to `damage`, until the layer is popped.
@@ -997,6 +1003,22 @@ fn clip_to_damage(painter: &mut impl PaintScene, damage: &[kurbo::Rect]) {
             clip.extend(kurbo::Shape::path_elements(rect, 0.1));
         }
         painter.push_clip_layer(peniko::Fill::NonZero, kurbo::Affine::IDENTITY, &clip);
+    }
+}
+
+/// The side of a patch that covers `length` pixels. Sizes are rounded up so that a
+/// frame's patches reuse the last frames' textures (making a texture took several
+/// milliseconds on a Mali-G71, and a scroll's strip is a little taller or shorter every
+/// frame): to a power of two while small, and to a multiple of 128 beyond 256, where a
+/// power of two could nearly double what is cleared and drawn (a 1200x679 video's
+/// patch was 2048x1024, 16 ms of a Galaxy Tab A's GPU a frame where 8 drew it).
+fn patch_side(length: u32) -> u32 {
+    const MIN: u32 = 64;
+    const STEP: u32 = 128;
+    if length <= 2 * STEP {
+        length.next_power_of_two().max(MIN)
+    } else {
+        length.div_ceil(STEP) * STEP
     }
 }
 
@@ -1017,10 +1039,6 @@ fn draw_patches(
     bindings: &vello_gpu::TextureBindings,
     groups: &[DamageGroup],
 ) {
-    /// Patch sizes round up to a power of two, at least this, so that a frame's patches
-    /// reuse the last frames' textures: making a texture took several milliseconds on a
-    /// Mali-G71, and a scroll's strip is a little taller or shorter every frame.
-    const MIN_SIZE: u32 = 64;
     /// Patches start on vello's grid of 4 by 4 pixel tiles, so that no tile is split
     /// between two of them.
     const TILE: u32 = 4;
@@ -1028,8 +1046,8 @@ fn draw_patches(
     for (bounds, rects) in groups {
         let x0 = bounds.x0 as u32 / TILE * TILE;
         let y0 = bounds.y0 as u32 / TILE * TILE;
-        let width = (bounds.x1 as u32 - x0).next_power_of_two().max(MIN_SIZE);
-        let height = (bounds.y1 as u32 - y0).next_power_of_two().max(MIN_SIZE);
+        let width = patch_side(bounds.x1 as u32 - x0);
+        let height = patch_side(bounds.y1 as u32 - y0);
         let index = match (0..pool.len())
             .find(|&i| !used[i] && pool[i].width() == width && pool[i].height() == height)
         {
@@ -1161,7 +1179,8 @@ fn paint_skip_lists(kind: &str) -> bool {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use super::{Spare, move_into_spare};
+    use super::{Spare, move_into_spare, patch_side};
+
     use kurbo::Rect;
     use wgpu::TextureViewDescriptor;
     use wgpu_context::DeviceHandle;
@@ -1344,5 +1363,17 @@ mod tests {
                 .count();
             assert_eq!(wrong, 0, "frame {frame}: {wrong} pixels differ");
         }
+    }
+
+    #[test]
+    fn patch_sides_round_up_without_doubling() {
+        assert_eq!(patch_side(1), 64);
+        assert_eq!(patch_side(100), 128);
+        assert_eq!(patch_side(256), 256);
+        assert_eq!(patch_side(257), 384);
+        assert_eq!(patch_side(679), 768);
+        assert_eq!(patch_side(1200), 1280);
+        // A strip a pixel taller or shorter keeps its texture
+        assert_eq!(patch_side(1190), patch_side(1201));
     }
 }
