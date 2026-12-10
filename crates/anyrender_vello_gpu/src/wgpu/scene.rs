@@ -310,6 +310,11 @@ pub struct VelloGpuScenePainter<'s> {
     /// Scenes to render into textures before the frame (`render_to_resource`), where the
     /// painter belongs to a renderer that does that.
     pub(crate) offscreen: Option<Offscreen>,
+    /// Applied before every transform: the move into a layer's own pixels while drawing a
+    /// layered frame's content (see `layered.rs`).
+    pub(crate) origin: Affine,
+    /// Where a frame drawn in layers sends what is drawn (see `layered.rs`).
+    pub(crate) routing: Option<super::layered::Routing>,
 }
 
 /// The textures a frame's painter asked for, rendered by its window renderer before the
@@ -353,6 +358,8 @@ pub(crate) fn render_offscreen(
             device_handle,
             glyph_caching,
             offscreen: None,
+            origin: Affine::IDENTITY,
+            routing: None,
         };
         render.scene.replay(&mut painter, Affine::IDENTITY);
         let depth_view = renderer.create_depth_texture_view(&vello_gpu::RenderSize {
@@ -404,6 +411,8 @@ impl VelloGpuScenePainter<'_> {
             device_handle,
             glyph_caching: false,
             offscreen: None,
+            origin: Affine::IDENTITY,
+            routing: None,
         }
     }
 
@@ -415,6 +424,11 @@ impl VelloGpuScenePainter<'_> {
     pub fn with_glyph_caching(mut self, enabled: bool) -> Self {
         self.glyph_caching = enabled;
         self
+    }
+
+    /// Set the scene's transform, after the move into a layer's pixels.
+    fn set_transform(&mut self, transform: Affine) {
+        self.scene.set_transform(self.origin * transform);
     }
 
     fn convert_paint(&mut self, paint: PaintRef<'_>) -> PaintType {
@@ -517,6 +531,19 @@ impl PaintScene for VelloGpuScenePainter<'_> {
         filter: Option<Arc<Filter>>,
         _backdrop_filter: Option<Arc<Filter>>,
     ) {
+        let blend = blend.into();
+        if self.routing.is_some() {
+            let (layer_filter, backdrop_filter) = (filter.clone(), _backdrop_filter.clone());
+            self.note_push(|| super::layered::OpenLayer::Layer {
+                fill,
+                blend,
+                alpha,
+                transform,
+                clip: clip.into_path(DEFAULT_TOLERANCE),
+                filter: layer_filter,
+                backdrop_filter,
+            });
+        }
         let (filter, region) = match filter.as_deref().and_then(crate::common::convert_filter) {
             Some(converted) => (
                 Some(converted),
@@ -524,7 +551,7 @@ impl PaintScene for VelloGpuScenePainter<'_> {
             ),
             None => (None, None),
         };
-        self.scene.set_transform(transform);
+        self.set_transform(transform);
         if let Some(region) = &region {
             self.scene.push_clip_rect(region);
         }
@@ -536,7 +563,7 @@ impl PaintScene for VelloGpuScenePainter<'_> {
                 .push_clip_path(&clip.into_path(DEFAULT_TOLERANCE));
         }
         self.scene
-            .push_layer(None, Some(blend.into()), Some(alpha), None, filter);
+            .push_layer(None, Some(blend), Some(alpha), None, filter);
         match &region {
             Some(region) => {
                 self.scene.push_clip_rect(region);
@@ -554,6 +581,8 @@ impl PaintScene for VelloGpuScenePainter<'_> {
         clip: &impl Shape,
     ) {
         let blend = BlendMode::new(Mix::Normal, Compose::DestIn);
+        // Recorded once, as a mask: not as the layers it is made of
+        let routing = self.routing.take();
 
         // Everything outside of the clip is masked out
         let everything = Rect::new(-1e6, -1e6, 1e6, 1e6);
@@ -578,10 +607,24 @@ impl PaintScene for VelloGpuScenePainter<'_> {
 
         // Luminance masks aren't supported yet, so they are treated as alpha masks
         self.push_layer(fill, blend, 1.0, transform, clip, None, None);
+        self.routing = routing;
+        self.note_push(|| super::layered::OpenLayer::Mask {
+            fill,
+            mode: _mode,
+            transform,
+            clip: clip.into_path(DEFAULT_TOLERANCE),
+        });
     }
 
     fn push_clip_layer(&mut self, fill: Fill, transform: Affine, clip: &impl Shape) {
-        self.scene.set_transform(transform);
+        if self.routing.is_some() {
+            self.note_push(|| super::layered::OpenLayer::Clip {
+                fill,
+                transform,
+                clip: clip.into_path(DEFAULT_TOLERANCE),
+            });
+        }
+        self.set_transform(transform);
         self.scene.set_fill_rule(fill);
         self.layer_stack.push(LayerKind::Clip);
         if let Some(rect) = clip.as_rect() {
@@ -595,6 +638,7 @@ impl PaintScene for VelloGpuScenePainter<'_> {
     }
 
     fn pop_layer(&mut self) {
+        self.note_pop();
         if let Some(kind) = self.layer_stack.pop() {
             match kind {
                 LayerKind::Layer => {
@@ -638,7 +682,7 @@ impl PaintScene for VelloGpuScenePainter<'_> {
             self.scene.set_aliasing_threshold(None);
             return;
         }
-        self.scene.set_transform(transform);
+        self.set_transform(transform);
         self.scene.set_stroke(style.clone());
         self.scene
             .set_aliasing_threshold((!anti_aliasing.is_enabled()).then_some(127));
@@ -676,7 +720,7 @@ impl PaintScene for VelloGpuScenePainter<'_> {
             self.scene.set_aliasing_threshold(None);
             return;
         }
-        self.scene.set_transform(transform);
+        self.set_transform(transform);
         self.scene.set_fill_rule(style);
         self.scene
             .set_aliasing_threshold((!anti_aliasing.is_enabled()).then_some(127));
@@ -730,7 +774,7 @@ impl PaintScene for VelloGpuScenePainter<'_> {
         let paint = self.convert_paint(paint);
         self.scene.set_paint(paint);
         self.scene.reset_paint_transform();
-        self.scene.set_transform(transform);
+        self.set_transform(transform);
 
         self.scene
             .set_aliasing_threshold((!anti_aliasing.is_enabled()).then_some(127));
@@ -776,6 +820,14 @@ impl PaintScene for VelloGpuScenePainter<'_> {
         }
         self.scene.set_aliasing_threshold(None);
     }
+    fn begin_layer_content(&mut self) {
+        self.begin_routed_content();
+    }
+
+    fn end_layer_content(&mut self) {
+        self.end_routed_content();
+    }
+
     fn draw_box_shadow(
         &mut self,
         transform: Affine,
@@ -787,7 +839,7 @@ impl PaintScene for VelloGpuScenePainter<'_> {
         kind: anyrender::BoxShadowKind,
     ) {
         let geometry = anyrender::BoxShadowGeometry::new(box_shape, offset, spread, std_dev, kind);
-        self.scene.set_transform(transform);
+        self.set_transform(transform);
         self.scene.set_paint(PaintType::Solid(color));
         self.scene.reset_paint_transform();
         self.scene.set_fill_rule(Fill::NonZero);

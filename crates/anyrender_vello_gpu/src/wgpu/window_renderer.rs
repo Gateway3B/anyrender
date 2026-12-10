@@ -113,8 +113,164 @@ struct ActiveRenderState {
     /// Small textures a kept frame's damage is drawn into before it is copied into the
     /// target (see `draw_patches`), reused from frame to frame.
     patches: Vec<wgpu::Texture>,
+    /// The textures of frames drawn in layers (see `layered.rs`)
+    layers: Option<LayerTextures>,
+    /// The scenes a frame drawn in layers draws besides the renderer's own, kept for the
+    /// next: one the port's size and one the window's
+    layer_scenes: Option<(VelloGpuScene, VelloGpuScene)>,
     #[cfg(feature = "log_frame_times")]
     gpu_timer: Option<super::gpu_timer::GpuTimer>,
+}
+
+/// What a frame drawn in layers keeps from one frame to the next: the window beneath the
+/// layered scroller's content, and that content (with a spare to move it through).
+struct LayerTextures {
+    beneath: TextureView,
+    layer: TextureView,
+    layer_spare: TextureView,
+    layer_depth: TextureView,
+    beneath_id: ResourceId,
+    layer_id: ResourceId,
+}
+
+impl LayerTextures {
+    /// Textures for a window of `window` and a port of `port` pixels, reusing `old` where
+    /// they still fit. The second value is whether any had to be made (and so holds nothing).
+    fn fit(
+        old: Option<Self>,
+        device: &wgpu::Device,
+        renderer: &mut VelloGpuRenderer,
+        format: TextureFormat,
+        window: (u32, u32),
+        port: (u32, u32),
+    ) -> (Self, bool) {
+        let make = |label, (width, height): (u32, u32)| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                })
+                .create_view(&TextureViewDescriptor::default())
+        };
+        let size = |view: &TextureView| (view.texture().width(), view.texture().height());
+        match old {
+            Some(old)
+                if size(&old.beneath) == window
+                    && size(&old.layer) == port
+                    && old.beneath.texture().format() == format =>
+            {
+                (old, false)
+            }
+            old => {
+                let (beneath_id, layer_id) = old
+                    .map(|old| (old.beneath_id, old.layer_id))
+                    .unwrap_or_else(|| (ResourceId::new(), ResourceId::new()));
+                (
+                    Self {
+                        beneath: make("Layered frame: beneath", window),
+                        layer: make("Layered frame: layer", port),
+                        layer_spare: make("Layered frame: layer (spare)", port),
+                        layer_depth: renderer.create_depth_texture_view(&RenderSize {
+                            width: port.0 as u16,
+                            height: port.1 as u16,
+                        }),
+                        beneath_id,
+                        layer_id,
+                    },
+                    true,
+                )
+            }
+        }
+    }
+
+    /// Move the layer's content by (`dx`, `dy`) pixels: copied once into the spare, which
+    /// takes its place. What the move uncovers is left as it was; the caller draws it.
+    fn shift(&mut self, encoder: &mut wgpu::CommandEncoder, dx: i32, dy: i32) {
+        let texture = self.layer.texture();
+        let (width, height) = (texture.width() as i32, texture.height() as i32);
+        let (kept_w, kept_h) = (width - dx.abs(), height - dy.abs());
+        if kept_w > 0 && kept_h > 0 {
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: (-dx).max(0) as u32,
+                        y: (-dy).max(0) as u32,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: self.layer_spare.texture(),
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: dx.max(0) as u32,
+                        y: dy.max(0) as u32,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: kept_w as u32,
+                    height: kept_h as u32,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        std::mem::swap(&mut self.layer, &mut self.layer_spare);
+    }
+}
+
+/// `rects` in whole pixels inside `bounds`, empty ones left out.
+fn whole_rects_in(rects: &[kurbo::Rect], bounds: kurbo::Rect) -> Vec<kurbo::Rect> {
+    rects
+        .iter()
+        .map(|rect| rect.expand().intersect(bounds))
+        .filter(|rect| rect.width() > 0.0 && rect.height() > 0.0)
+        .collect()
+}
+
+/// `damage` as the rectangles a render clears (see [`clearing`]).
+fn clear_rects(damage: Option<&[kurbo::Rect]>) -> Option<Vec<vello_common::geometry::RectU16>> {
+    damage.map(|rects| {
+        rects
+            .iter()
+            .map(|rect| {
+                vello_common::geometry::RectU16::new(
+                    rect.x0 as u16,
+                    rect.y0 as u16,
+                    rect.x1 as u16,
+                    rect.y1 as u16,
+                )
+            })
+            .collect()
+    })
+}
+
+/// Options that clear only `rects` (everything for `None`) before drawing.
+fn clearing(rects: &Option<Vec<vello_common::geometry::RectU16>>) -> RenderOptions<'_> {
+    let mut options = RenderOptions::default();
+    if let Some(rects) = rects {
+        options.target_init = TargetInit::Clear(ClearSettings::Rects {
+            color: peniko::color::AlphaColor::TRANSPARENT,
+            rects,
+        });
+    }
+    options
 }
 
 /// Result of a successful asynchronous resume; both the active state and the
@@ -477,6 +633,8 @@ impl WindowRenderer for VelloGpuWindowRenderer {
                     pending_shift: None,
                     spare: None,
                     patches: Vec::new(),
+                    layers: None,
+                    layer_scenes: None,
                     texture_bindings,
                 },
             });
@@ -580,6 +738,35 @@ impl WindowRenderer for VelloGpuWindowRenderer {
         damage: Option<&[kurbo::Rect]>,
         draw_fn: F,
     ) {
+        self.render_frame(damage, None, draw_fn);
+    }
+
+    fn draws_layers(&self) -> bool {
+        self.config.keep_frames && self.config.layers
+    }
+
+    fn render_layered<F: FnOnce(&mut Self::ScenePainter<'_>, Option<&[kurbo::Rect]>)>(
+        &mut self,
+        frame: &anyrender::LayeredFrame<'_>,
+        draw_fn: F,
+    ) -> bool {
+        if !self.draws_layers() || !matches!(self.render_state, RenderState::Active(_)) {
+            return false;
+        }
+        self.render_frame(frame.window, Some(frame), draw_fn);
+        true
+    }
+}
+
+impl VelloGpuWindowRenderer {
+    /// A frame drawn over the kept one where `damage` changed (everything for `None`), or
+    /// drawn in layers (see `layered.rs`).
+    fn render_frame<F: FnOnce(&mut VelloGpuScenePainter<'_>, Option<&[kurbo::Rect]>)>(
+        &mut self,
+        damage: Option<&[kurbo::Rect]>,
+        layered: Option<&anyrender::LayeredFrame<'_>>,
+        draw_fn: F,
+    ) {
         let RenderState::Active(state) = &mut self.render_state else {
             return;
         };
@@ -589,13 +776,45 @@ impl WindowRenderer for VelloGpuWindowRenderer {
         // Draw only the damage when the last frame is still in the target, in whole pixels.
         let kept = self.config.keep_frames && state.frame_kept;
         let window = kurbo::Rect::new(0.0, 0.0, width as f64, height as f64);
-        let damage: Option<Vec<kurbo::Rect>> = damage.filter(|_| kept).map(|rects| {
-            rects
-                .iter()
-                .map(|rect| rect.expand().intersect(window))
-                .filter(|rect| rect.width() > 0.0 && rect.height() > 0.0)
-                .collect()
+        // A frame drawn in layers: its textures, and what each of its scenes draws
+        let layered = layered.and_then(|frame| {
+            let port = frame.port.expand().intersect(window);
+            if port.width() < 1.0 || port.height() < 1.0 {
+                return None;
+            }
+            let (textures, made) = LayerTextures::fit(
+                state.layers.take(),
+                render_surface.device(),
+                &mut state.renderer,
+                DEFAULT_TEXTURE_FORMAT,
+                (width, height),
+                (port.width() as u32, port.height() as u32),
+            );
+            let reset = frame.reset || made || !kept;
+            let layer_bounds = kurbo::Rect::new(0.0, 0.0, port.width(), port.height());
+            let pick = |rects: Option<&[kurbo::Rect]>, bounds| {
+                rects
+                    .filter(|_| !reset)
+                    .map(|rects| whole_rects_in(rects, bounds))
+            };
+            Some((
+                textures,
+                port,
+                if reset { (0, 0) } else { frame.shift },
+                pick(frame.beneath, window),
+                pick(frame.layer, layer_bounds),
+                reset,
+                pick(frame.paint, window),
+            ))
         });
+        let damage: Option<Vec<kurbo::Rect>> = damage
+            .filter(|_| kept && !layered.as_ref().is_some_and(|layered| layered.5))
+            .map(|rects| whole_rects_in(rects, window));
+        // What the frame paints (drawn in layers, what the document says it has to)
+        let painted: Option<Vec<kurbo::Rect>> = match &layered {
+            None => damage.clone(),
+            Some(layered) => layered.6.clone(),
+        };
 
         debug_timer!(timer, feature = "log_frame_times");
 
@@ -624,6 +843,8 @@ impl WindowRenderer for VelloGpuWindowRenderer {
                 format: DEFAULT_TEXTURE_FORMAT,
                 renders: Vec::new(),
             }),
+            origin: kurbo::Affine::IDENTITY,
+            routing: None,
         };
         // A kept frame's damage is drawn into small textures (patches) and copied into
         // place: a render pass over the whole target loads and stores all of it (on a tiled
@@ -642,18 +863,68 @@ impl WindowRenderer for VelloGpuWindowRenderer {
         );
         #[cfg(not(feature = "log_frame_times"))]
         let (patches_on, most) = (true, MOST_OF_WINDOW);
+        if let Some((textures, port, _, beneath, layer, _, _)) = &layered {
+            // Registered before the scene is drawn, which draws them only if they are
+            // (again once the layer has moved: the texture behind its id changes)
+            scene_painter
+                .image_manager
+                .texture_bindings
+                .insert(textures.beneath_id, textures.beneath.clone());
+            scene_painter
+                .image_manager
+                .texture_bindings
+                .insert(textures.layer_id, textures.layer.clone());
+            let level = self.config.render_settings.level();
+            // Last frame's scenes, emptied, where their sizes still fit
+            let sized = |scene: &VelloGpuScene, (w, h): (f64, f64)| {
+                scene.width() == w as u16 && scene.height() == h as u16
+            };
+            let (port_size, window_size) =
+                ((port.width(), port.height()), (width as f64, height as f64));
+            let (mut port_scene, mut window_scene) = match state.layer_scenes.take() {
+                Some((port_scene, window_scene))
+                    if sized(&port_scene, port_size) && sized(&window_scene, window_size) =>
+                {
+                    (port_scene, window_scene)
+                }
+                _ => (
+                    VelloGpuScene::new_with(port_size.0 as u16, port_size.1 as u16, level),
+                    VelloGpuScene::new_with(width as u16, height as u16, level),
+                ),
+            };
+            port_scene.reset();
+            window_scene.reset();
+            scene_painter.start_routing(super::layered::Routing {
+                phase: super::layered::Phase::Beneath,
+                open: Vec::new(),
+                waiting: vec![port_scene, window_scene],
+                beneath: None,
+                layer: None,
+                port: *port,
+                window,
+                beneath_image: textures.beneath_id,
+                layer_image: textures.layer_id,
+                beneath_damage: beneath.clone(),
+                layer_damage: layer.clone(),
+                window_damage: damage.clone(),
+                base_color: (self.config.base_color != Color::TRANSPARENT)
+                    .then_some(self.config.base_color),
+            });
+        }
         let patches = damage
             .as_deref()
             .filter(|_| patches_on)
             .and_then(|rects| plan_patches(rects, width, height, most));
         let clipped = match (&damage, &patches) {
+            // A frame drawn in layers clips each of its scenes itself
+            _ if layered.is_some() => false,
             (Some(rects), None) => {
                 clip_to_damage(&mut scene_painter, rects);
                 true
             }
             _ => false,
         };
-        if self.config.base_color != Color::TRANSPARENT {
+        if self.config.base_color != Color::TRANSPARENT && layered.is_none() {
             for rect in damage.as_deref().unwrap_or(std::slice::from_ref(&window)) {
                 scene_painter.fill(
                     peniko::Fill::NonZero,
@@ -666,10 +937,11 @@ impl WindowRenderer for VelloGpuWindowRenderer {
             }
         }
         // Regenerate the vello scene
-        draw_fn(&mut scene_painter, damage.as_deref());
+        draw_fn(&mut scene_painter, painted.as_deref());
         if clipped {
             scene_painter.pop_layer();
         }
+        let routed = scene_painter.finish_routing();
         let offscreen = scene_painter.offscreen.take().map(|o| o.renders);
         timer.record_time("cmd");
 
@@ -691,6 +963,91 @@ impl WindowRenderer for VelloGpuWindowRenderer {
             self.config.glyph_caching,
         );
         timer.record_time("offscreen");
+
+        // A frame drawn in layers: what is beneath the content and the content, each into
+        // the texture it keeps, before the window draws them
+        if let Some((mut textures, port, (dx, dy), beneath, layer, _, _)) = layered {
+            let (beneath_scene, layer_scene) = routed.expect("routed when drawn in layers");
+            // Small damage through patches, as the window's (a pass over a whole texture
+            // loads and stores all of it on a tiled GPU)
+            if let Some(groups) = beneath
+                .as_deref()
+                .and_then(|rects| plan_patches(rects, width, height, MOST_OF_WINDOW))
+            {
+                draw_patches(
+                    &mut state.renderer,
+                    &beneath_scene,
+                    &mut state.resources,
+                    &mut encoder,
+                    render_surface.device(),
+                    textures.beneath.texture(),
+                    &mut state.patches,
+                    state.texture_bindings.bindings(),
+                    &groups,
+                );
+            } else if beneath.as_ref().is_none_or(|rects| !rects.is_empty()) {
+                let _ = state.renderer.render(
+                    &beneath_scene,
+                    &mut state.resources,
+                    &mut encoder,
+                    RenderTarget {
+                        view: &textures.beneath,
+                        depth_view: Some(&state.depth_texture_view),
+                    },
+                    state.texture_bindings.bindings(),
+                    clearing(&clear_rects(beneath.as_deref())),
+                );
+            }
+            if (dx, dy) != (0, 0) {
+                textures.shift(&mut encoder, dx, dy);
+                state
+                    .texture_bindings
+                    .insert(textures.layer_id, textures.layer.clone());
+            }
+            let (port_width, port_height) = (port.width() as u32, port.height() as u32);
+            let layer_groups = layer
+                .as_deref()
+                .and_then(|rects| plan_patches(rects, port_width, port_height, MOST_OF_WINDOW));
+            if let (Some(layer_scene), Some(groups)) = (&layer_scene, &layer_groups) {
+                draw_patches(
+                    &mut state.renderer,
+                    layer_scene,
+                    &mut state.resources,
+                    &mut encoder,
+                    render_surface.device(),
+                    textures.layer.texture(),
+                    &mut state.patches,
+                    state.texture_bindings.bindings(),
+                    groups,
+                );
+            } else if let Some(layer_scene) = &layer_scene
+                && layer.as_ref().is_none_or(|rects| !rects.is_empty())
+            {
+                let _ = state.renderer.render(
+                    layer_scene,
+                    &mut state.resources,
+                    &mut encoder,
+                    RenderTarget {
+                        view: &textures.layer,
+                        depth_view: Some(&textures.layer_depth),
+                    },
+                    state.texture_bindings.bindings(),
+                    clearing(&clear_rects(layer.as_deref())),
+                );
+            }
+            state
+                .texture_bindings
+                .insert(textures.beneath_id, textures.beneath.clone());
+            state
+                .texture_bindings
+                .insert(textures.layer_id, textures.layer.clone());
+            state.layers = Some(textures);
+            state.pending_shift = None;
+            // Kept for the next frame (the beneath scene is window-sized like the window's)
+            if let Some(layer_scene) = layer_scene {
+                state.layer_scenes = Some((layer_scene, beneath_scene));
+            }
+        }
 
         let Ok(texture_view) = render_surface.target_texture_view() else {
             // Skip frame in case of error getting surface texture
@@ -1315,6 +1672,13 @@ fn paint_skip_lists(kind: &str) -> bool {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+/// The tests' readback of a whole W x H texture (64 x 48)
+#[cfg(test)]
+fn tests_read(handle: &wgpu_context::DeviceHandle, texture: &wgpu::Texture) -> Vec<u8> {
+    tests::read(handle, texture)
+}
+
+#[cfg(test)]
 mod tests {
     use super::{Spare, move_into_spare, patch_side};
 
@@ -1325,7 +1689,7 @@ mod tests {
     const W: u32 = 64;
     const H: u32 = 48;
 
-    fn read(handle: &DeviceHandle, texture: &wgpu::Texture) -> Vec<u8> {
+    pub(super) fn read(handle: &DeviceHandle, texture: &wgpu::Texture) -> Vec<u8> {
         let buffer = handle.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: (W * H * 4) as u64,
@@ -1591,5 +1955,335 @@ mod tests {
                 (392, vec![(100, 180)])
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod layered_tests {
+    use super::super::layered::{Phase, Routing};
+    use super::super::scene::{ExternalTextures, ImageManager, VelloGpuScenePainter};
+    use super::{LayerTextures, clear_rects, clearing};
+    use crate::common::ImageCache;
+    use anyrender::{AntiAliasing, PaintScene};
+    use kurbo::{Affine, Rect};
+    use peniko::{Color, Fill};
+    use wgpu::TextureFormat;
+    use wgpu_context::DeviceHandle;
+
+    const W: u32 = 64;
+    const H: u32 = 48;
+    /// The scroller's port
+    const PORT: Rect = Rect::new(10.0, 8.0, 50.0, 40.0);
+
+    /// A page with a striped backdrop, a scroller of half-transparent shapes scrolled
+    /// `scroll` px down, a bar drawn over it, and a box beneath it whose color is `tint`.
+    fn page(painter: &mut impl PaintScene, scroll: f64, tint: u8, marked: bool) {
+        for i in 0..16 {
+            painter.fill(
+                Fill::NonZero,
+                Affine::IDENTITY,
+                Color::from_rgb8((i * 15) as u8, 90, 200 - (i * 9) as u8),
+                None,
+                &Rect::new(
+                    f64::from(i) * 4.0,
+                    0.0,
+                    f64::from(i) * 4.0 + 4.0,
+                    f64::from(H),
+                ),
+                AntiAliasing::Enabled,
+            );
+        }
+        painter.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgb8(tint, 20, 20),
+            None,
+            &Rect::new(30.0, 30.0, 60.0, 46.0),
+            AntiAliasing::Enabled,
+        );
+        painter.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &PORT);
+        if marked {
+            painter.begin_layer_content();
+        }
+        let content = Affine::translate((PORT.x0, PORT.y0 - scroll));
+        for row in 0..12 {
+            let y = f64::from(row) * 9.0;
+            painter.fill(
+                Fill::NonZero,
+                content,
+                Color::from_rgba8(250, 240 - row as u8 * 15, 40, 140),
+                None,
+                &kurbo::RoundedRect::new(3.0, y + 1.0, 37.0, y + 7.5, 2.5),
+                AntiAliasing::Enabled,
+            );
+            painter.fill(
+                Fill::NonZero,
+                content,
+                Color::from_rgba8(20, 40, 250, 200),
+                None,
+                &kurbo::Circle::new((20.0 + f64::from(row % 3) * 9.0, y + 4.3), 2.7),
+                AntiAliasing::Enabled,
+            );
+        }
+        if marked {
+            painter.end_layer_content();
+        }
+        // A scrollbar over the content
+        painter.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(255, 255, 255, 160),
+            None,
+            &Rect::new(
+                PORT.x1 - 3.0,
+                PORT.y0 + 2.0 + scroll / 4.0,
+                PORT.x1 - 1.0,
+                PORT.y0 + 14.0 + scroll / 4.0,
+            ),
+            AntiAliasing::Enabled,
+        );
+        painter.pop_layer();
+    }
+
+    fn read(handle: &DeviceHandle, texture: &wgpu::Texture) -> Vec<u8> {
+        super::tests_read(handle, texture)
+    }
+
+    /// Frames drawn in layers, the content moved and its strips drawn, something beneath
+    /// changed between, match the same frames drawn whole.
+    #[test]
+    fn a_frame_drawn_in_layers_matches_one_drawn_whole() {
+        let instance = wgpu::Instance::default();
+        let Ok(handle) = pollster::block_on(DeviceHandle::new_from_compatible_surface(
+            instance, None, None, None,
+        )) else {
+            eprintln!("Skipping GPU layered test: no adapter/device available");
+            return;
+        };
+        let format = TextureFormat::Rgba8Unorm;
+        let (mut renderer, mut resources) = vello_gpu::Renderer::new(
+            &handle.device,
+            &handle.queue,
+            &vello_gpu::RenderTargetConfig {
+                format,
+                width: W as u16,
+                height: H as u16,
+            },
+        );
+        let mut cache = ImageCache::default();
+        let mut bindings = ExternalTextures::default();
+        let depth = renderer.create_depth_texture_view(&vello_gpu::RenderSize {
+            width: W as u16,
+            height: H as u16,
+        });
+        let target = |label| {
+            handle.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: W,
+                    height: H,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        };
+        let (whole, kept) = (target("whole"), target("kept window"));
+        let window = Rect::new(0.0, 0.0, f64::from(W), f64::from(H));
+        let mut layers: Option<LayerTextures> = None;
+        let mut last_scroll = 0.0;
+        // (scroll, tint beneath): a first frame, scrolls both ways, a change beneath
+        for (frame, (scroll, tint)) in
+            [(0.0, 100), (5.0, 100), (13.0, 100), (13.0, 200), (2.0, 200)]
+                .into_iter()
+                .enumerate()
+        {
+            let first = frame == 0;
+            // Drawn whole
+            let mut scene = vello_gpu::Scene::new(W as u16, H as u16);
+            let mut painter = VelloGpuScenePainter::new(
+                &mut scene,
+                ImageManager::new(
+                    &mut resources,
+                    &handle.device,
+                    &handle.queue,
+                    &mut cache,
+                    &mut bindings,
+                ),
+                &handle,
+            );
+            page(&mut painter, scroll, tint, false);
+            drop(painter);
+            let mut encoder = handle.device.create_command_encoder(&Default::default());
+            renderer
+                .render(
+                    &scene,
+                    &mut resources,
+                    &mut encoder,
+                    vello_gpu::RenderTarget {
+                        view: &whole.create_view(&Default::default()),
+                        depth_view: Some(&depth),
+                    },
+                    bindings.bindings(),
+                    vello_gpu::RenderOptions::default(),
+                )
+                .unwrap();
+            handle.queue.submit([encoder.finish()]);
+
+            // Drawn in layers, as `render_frame` draws them
+            let (mut textures, _) = LayerTextures::fit(
+                layers.take(),
+                &handle.device,
+                &mut renderer,
+                format,
+                (W, H),
+                (PORT.width() as u32, PORT.height() as u32),
+            );
+            let dy = (last_scroll - scroll) as i32;
+            last_scroll = scroll;
+            let layer_bounds = Rect::new(0.0, 0.0, PORT.width(), PORT.height());
+            let (beneath, layer, window_damage) = if first {
+                (None, None, None)
+            } else {
+                let strip = if dy < 0 {
+                    Rect::new(
+                        0.0,
+                        layer_bounds.y1 + f64::from(dy),
+                        layer_bounds.x1,
+                        layer_bounds.y1,
+                    )
+                } else {
+                    Rect::new(0.0, 0.0, layer_bounds.x1, f64::from(dy))
+                };
+                let changed = Rect::new(30.0, 30.0, 60.0, 46.0);
+                (
+                    Some(vec![changed]),
+                    Some(vec![
+                        strip,
+                        (changed - PORT.origin().to_vec2()).intersect(layer_bounds),
+                    ]),
+                    Some(vec![PORT, changed]),
+                )
+            };
+            bindings.insert(textures.beneath_id, textures.beneath.clone());
+            bindings.insert(textures.layer_id, textures.layer.clone());
+            let mut scene = vello_gpu::Scene::new(W as u16, H as u16);
+            let mut painter = VelloGpuScenePainter::new(
+                &mut scene,
+                ImageManager::new(
+                    &mut resources,
+                    &handle.device,
+                    &handle.queue,
+                    &mut cache,
+                    &mut bindings,
+                ),
+                &handle,
+            );
+            painter.start_routing(Routing {
+                phase: Phase::Beneath,
+                open: Vec::new(),
+                waiting: vec![
+                    vello_gpu::Scene::new(PORT.width() as u16, PORT.height() as u16),
+                    vello_gpu::Scene::new(W as u16, H as u16),
+                ],
+                beneath: None,
+                layer: None,
+                port: PORT,
+                window,
+                beneath_image: textures.beneath_id,
+                layer_image: textures.layer_id,
+                beneath_damage: beneath.clone(),
+                layer_damage: layer.clone(),
+                window_damage: window_damage.clone(),
+                base_color: None,
+            });
+            page(&mut painter, scroll, tint, true);
+            let (beneath_scene, layer_scene) = painter.finish_routing().unwrap();
+            drop(painter);
+            let mut encoder = handle.device.create_command_encoder(&Default::default());
+            renderer
+                .render(
+                    &beneath_scene,
+                    &mut resources,
+                    &mut encoder,
+                    vello_gpu::RenderTarget {
+                        view: &textures.beneath,
+                        depth_view: Some(&depth),
+                    },
+                    bindings.bindings(),
+                    clearing(&clear_rects(beneath.as_deref())),
+                )
+                .unwrap();
+            if dy != 0 && !first {
+                textures.shift(&mut encoder, 0, dy);
+            }
+            renderer
+                .render(
+                    &layer_scene.expect("the content was drawn"),
+                    &mut resources,
+                    &mut encoder,
+                    vello_gpu::RenderTarget {
+                        view: &textures.layer,
+                        depth_view: Some(&textures.layer_depth),
+                    },
+                    bindings.bindings(),
+                    clearing(&clear_rects(layer.as_deref())),
+                )
+                .unwrap();
+            bindings.insert(textures.beneath_id, textures.beneath.clone());
+            bindings.insert(textures.layer_id, textures.layer.clone());
+            renderer
+                .render(
+                    &scene,
+                    &mut resources,
+                    &mut encoder,
+                    vello_gpu::RenderTarget {
+                        view: &kept.create_view(&Default::default()),
+                        depth_view: Some(&depth),
+                    },
+                    bindings.bindings(),
+                    clearing(&clear_rects(window_damage.as_deref())),
+                )
+                .unwrap();
+            handle.queue.submit([encoder.finish()]);
+            layers = Some(textures);
+
+            let (expected, got) = (read(&handle, &whole), read(&handle, &kept));
+            let worst = expected
+                .iter()
+                .zip(&got)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap();
+            if worst > 3 {
+                let (mut x0, mut y0, mut x1, mut y1) = (W, H, 0, 0);
+                for (i, (a, b)) in expected.chunks(4).zip(got.chunks(4)).enumerate() {
+                    if a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > 3) {
+                        let (x, y) = (i as u32 % W, i as u32 / W);
+                        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+                    }
+                }
+                let at = |x: u32, y: u32| {
+                    let i = ((y * W + x) * 4) as usize;
+                    (&expected[i..i + 4], &got[i..i + 4])
+                };
+                eprintln!(
+                    "differs in {x0},{y0}..{x1},{y1}; at 2,2 {:?}; at 20,20 {:?}; at 35,35 {:?}",
+                    at(2, 2),
+                    at(20, 20),
+                    at(35, 35)
+                );
+            }
+            assert!(
+                worst <= 3,
+                "frame {frame} (scroll {scroll}): drawn in layers it differs by up to {worst}"
+            );
+        }
     }
 }

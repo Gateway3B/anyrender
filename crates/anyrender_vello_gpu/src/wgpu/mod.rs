@@ -1,5 +1,6 @@
 #[cfg(feature = "log_frame_times")]
 mod gpu_timer;
+mod layered;
 mod scene;
 mod window_renderer;
 

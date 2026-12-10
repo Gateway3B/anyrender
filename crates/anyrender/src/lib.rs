@@ -216,6 +216,54 @@ pub trait WindowRenderer: RenderContext {
         let _ = (rect, dx, dy);
         false
     }
+
+    /// Whether this renderer draws frames in layers ([`render_layered`](Self::render_layered)).
+    fn draws_layers(&self) -> bool {
+        false
+    }
+
+    /// Draw a frame in layers: one scroller's content in a layer of its own, kept from
+    /// frame to frame, which a scroll moves without painting it again, and composited over
+    /// what is beneath it. `draw_fn` paints the whole scene, marking where the scroller's
+    /// content begins and ends ([`PaintScene::begin_layer_content`]); it is told what it
+    /// has to paint, in physical pixels of the window (`None` for everything), as in
+    /// [`render_damaged`](Self::render_damaged). Returns `false`, having drawn nothing,
+    /// where the renderer does not draw layers: the caller draws the frame another way.
+    ///
+    /// The frame drawn is the one the scene would draw on its own, whenever what is beneath
+    /// the content reaches it only through the content's transparency: nothing between them
+    /// blends with it, filters it or masks it.
+    fn render_layered<F: FnOnce(&mut Self::ScenePainter<'_>, Option<&[kurbo::Rect]>)>(
+        &mut self,
+        frame: &LayeredFrame<'_>,
+        draw_fn: F,
+    ) -> bool {
+        let _ = (frame, draw_fn);
+        false
+    }
+}
+
+/// A frame drawn in layers (see [`WindowRenderer::render_layered`]). Rectangles are in
+/// whole physical pixels; `None` damage is all of it.
+#[derive(Clone, Copy, Debug)]
+pub struct LayeredFrame<'a> {
+    /// Where the scroller's content shows, in the window: its scrollport, cut to what clips it.
+    pub port: kurbo::Rect,
+    /// How far the content moved since the last frame drawn in layers (a scroll).
+    pub shift: (i32, i32),
+    /// The layer starts afresh (a new scroller, or a port moved or resized): everything in
+    /// it and beneath it is drawn.
+    pub reset: bool,
+    /// What changed beneath the content, in the window.
+    pub beneath: Option<&'a [kurbo::Rect]>,
+    /// What changed in the content after the move, from the port's top left.
+    pub layer: Option<&'a [kurbo::Rect]>,
+    /// What changed in the window: everything above, and what is drawn over the content.
+    pub window: Option<&'a [kurbo::Rect]>,
+    /// What the scene has to paint, in the window: what changed beneath, the layer's
+    /// damage there, and what is drawn over the port where the window composites it again
+    /// (the rest of the port is the two textures). `None` for everything.
+    pub paint: Option<&'a [kurbo::Rect]>,
 }
 
 /// Abstraction for rendering a scene to an image buffer.
@@ -354,6 +402,17 @@ pub trait PaintScene: RenderContext {
     );
 
     // --- Provided methods
+
+    /// Marks where the content of a layered frame's scroller begins: what is drawn from
+    /// here to [`end_layer_content`](Self::end_layer_content) goes into the scroller's
+    /// layer (see [`WindowRenderer::render_layered`]), what came before beneath it, and
+    /// what comes after over it. A painter that passes its commands on to another must pass
+    /// these on too. The default does nothing: a frame not drawn in layers ignores them.
+    fn begin_layer_content(&mut self) {}
+
+    /// Marks where the content of a layered frame's scroller ends (see
+    /// [`begin_layer_content`](Self::begin_layer_content)).
+    fn end_layer_content(&mut self) {}
 
     /// Append a recorded Scene Fragment to the current scene
     fn append_scene(&mut self, scene: Scene, scene_transform: Affine) {
